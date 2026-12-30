@@ -61,18 +61,85 @@ jobs:
           "PRIVATE_SUBNET_ID_B": "${{ vars.PRIVATE_SUBNET_ID_B || 'subnet-02e4d512f8859e684' }}",
           "GITHUB_RUN_ID": "${{ github.run_id }}"
         }
+      # Keep the EKS cluster until Kubernetes objects are gone. Deleting the
+      # cluster during failure debug removes the API those objects need.
       debug-resource-types: |
         [
-          "nitrosandboxstacks.hops.ops.com.ai",
-          "eksclusters.aws.hops.ops.com.ai"
+          "nitrosandboxstacks.hops.ops.com.ai"
         ]
       delete-extra-resources: |
         [
           "eksclusters.aws.hops.ops.com.ai"
         ]
       timeout-minutes: 80
-      cleanup-timeout-minutes: 25
-      delete-extra-resources-timeout-minutes: 12
+      cleanup-timeout-minutes: 30
+      delete-extra-resources-timeout-minutes: 20
+
+  # Prints verifier output while the cluster still exists. The e2e job deletes
+  # the cluster before leftover-cleanup can read pod logs.
+  e2e-live-diagnostics:
+    name: e2e-live-diagnostics
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Configure AWS Credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: arn:aws:iam::034489662075:role/hops-github-actions
+          aws-region: us-east-2
+          role-duration-seconds: 7200
+      - name: Print live Nitro Sandbox diagnostics
+        run: |
+          set -eu
+          if ! command -v kubectl >/dev/null 2>&1; then
+            mkdir -p "$HOME/bin"
+            curl -fsSL -o "$HOME/bin/kubectl" "https://dl.k8s.io/release/$(curl -fsSL https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+            chmod +x "$HOME/bin/kubectl"
+            export PATH="$HOME/bin:$PATH"
+          fi
+          dump_cluster() {
+            cluster="$1"
+            echo "=== live diagnostics for $cluster $(date -u +%H:%M:%S) ==="
+            aws eks update-kubeconfig --name "$cluster" --region "$AWS_REGION" >/dev/null
+            kubectl -n nitro-e2e logs job/nitro-sandbox-verify --tail=200 || true
+            echo "=== persisted verifier log ==="
+            kubectl -n nitro-e2e get configmap nitro-e2e-verify-result -o go-template='{{index .data "verify.log"}}{{"\n"}}' || true
+            kubectl -n nitro-e2e get configmap nitro-e2e-diagnostics -o go-template='{{index .data "report"}}{{"\n"}}' || true
+            kubectl get events -A --sort-by=.lastTimestamp || true
+            kubectl get nodes -o wide || true
+            kubectl get nodepool,ec2nodeclass,nodeclaim -o wide || true
+            kubectl describe nodepool hops-nitro || true
+            kubectl describe nodeclaim -l karpenter.sh/nodepool=hops-nitro || true
+            kubectl get ec2nodeclass hops-nitro-sandbox -o yaml || true
+            kubectl logs -n karpenter -l app.kubernetes.io/name=karpenter --tail=200 || true
+            kubectl -n nitro-e2e get pods -o wide || true
+            kubectl -n nitro-e2e describe pod || true
+            kubectl get runtimeclass isolated-sandbox -o yaml || true
+            kubectl -n nitro-sandbox-system get pods,daemonsets -o wide || true
+          }
+          seen=""
+          i=0
+          while [ "$i" -lt 90 ]; do
+            clusters=$(aws eks list-clusters --query 'clusters' --output text | tr '\t' '\n' | awk '/^e2e-nitro-/' || true)
+            for cluster in $clusters; do
+              status=$(aws eks describe-cluster --name "$cluster" --query 'cluster.status' --output text 2>/dev/null || echo GONE)
+              if [ "$status" = "ACTIVE" ]; then
+                dump_cluster "$cluster" || true
+                seen="$cluster"
+              fi
+            done
+            if [ -n "$seen" ] && [ -z "$clusters" ]; then
+              break
+            fi
+            i=$((i + 1))
+            sleep 60
+          done
+          if [ -z "$seen" ]; then
+            echo "No active e2e-nitro cluster appeared for live diagnostics"
+          fi
 
   leftover-cleanup:
     name: leftover-cleanup

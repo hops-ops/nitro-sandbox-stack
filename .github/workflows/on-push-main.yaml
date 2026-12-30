@@ -54,18 +54,19 @@ jobs:
           "PRIVATE_SUBNET_ID_B": "${{ vars.PRIVATE_SUBNET_ID_B || 'subnet-02e4d512f8859e684' }}",
           "GITHUB_RUN_ID": "${{ github.run_id }}"
         }
+      # Keep the EKS cluster until Kubernetes objects are gone. Deleting the
+      # cluster during failure debug removes the API those objects need.
       debug-resource-types: |
         [
-          "nitrosandboxstacks.hops.ops.com.ai",
-          "eksclusters.aws.hops.ops.com.ai"
+          "nitrosandboxstacks.hops.ops.com.ai"
         ]
       delete-extra-resources: |
         [
           "eksclusters.aws.hops.ops.com.ai"
         ]
       timeout-minutes: 80
-      cleanup-timeout-minutes: 25
-      delete-extra-resources-timeout-minutes: 12
+      cleanup-timeout-minutes: 30
+      delete-extra-resources-timeout-minutes: 20
 
   leftover-cleanup:
     name: leftover-cleanup

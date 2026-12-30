@@ -37,6 +37,22 @@ _node_pool = "hops-nitro"
 _verify_script = "KARPENTER_NS=karpenter\n" + """
 set -eu
 
+LOG=/tmp/verify.log
+: >"$LOG"
+# Keep a copy of verifier output for the persisted ConfigMap, and still
+# print it to the Job log.
+exec 3>&1 4>&2
+exec >"$LOG" 2>&1
+
+finish() {
+  rc=$?
+  trap - EXIT
+  cat "$LOG" >&3 || true
+  kubectl -n nitro-e2e create configmap nitro-e2e-verify-result --from-file=verify.log="$LOG" --dry-run=client -o yaml | kubectl apply -f - >&3 2>&4 || true
+  exit "$rc"
+}
+trap finish EXIT
+
 dump_diagnostics() {
   {
     echo "=== verify job pod ==="
@@ -86,7 +102,7 @@ fi
 
 echo "creating Nitro Sandbox probe pod"
 kubectl delete pod nitro-sandbox-probe -n nitro-e2e --ignore-not-found --wait=true >/dev/null 2>&1 || true
-cat <<'EOF' | kubectl apply -f -
+if ! cat <<'EOF' | kubectl apply -f -
 apiVersion: v1
 kind: Pod
 metadata:
@@ -118,6 +134,11 @@ spec:
         cpu: "1"
         memory: 512Mi
 EOF
+then
+  echo "FAIL: could not create Nitro Sandbox probe pod"
+  dump_diagnostics
+  exit 1
+fi
 
 echo "waiting for Nitro Sandbox probe pod to complete"
 i=0
@@ -410,6 +431,21 @@ _items = [
                                 cpu = "4"
                                 memory = "16Gi"
                             }
+                            # The verify Job cannot run on Fargate. Default
+                            # capacity is on-demand so the Job is not waiting
+                            # on a spot interruption or an empty spot pool.
+                            nodePools.default.requirements = [
+                                {
+                                    key = "karpenter.sh/capacity-type"
+                                    operator = "In"
+                                    values = ["on-demand"]
+                                }
+                                {
+                                    key = "kubernetes.io/os"
+                                    operator = "In"
+                                    values = ["linux"]
+                                }
+                            ]
                         }
                     }
                 }
@@ -517,7 +553,7 @@ _items = [
                                 {
                                     apiGroups = [""]
                                     resources = ["pods", "pods/log", "nodes", "namespaces", "events", "configmaps"]
-                                    verbs = ["get", "list", "watch", "create", "delete"]
+                                    verbs = ["get", "list", "watch", "create", "delete", "patch", "update"]
                                 }
                                 {
                                     apiGroups = ["node.k8s.io"]
