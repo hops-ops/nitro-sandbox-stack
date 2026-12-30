@@ -1,0 +1,53 @@
+# code: language=yaml
+#
+# Compute status from composed Kubernetes objects.
+#
+
+{{- $observed := $.observed.resources | default dict }}
+
+{{- $checkReady := dict }}
+{{- range $key := list "namespace" "ec2nodeclass" "nodepool" "runtimeclass-isolated-sandbox" "startup-daemonset" }}
+  {{- $entry := get $observed $key | default dict }}
+  {{- $resource := $entry.resource | default dict }}
+  {{- $status := $resource.status | default dict }}
+  {{- $ready := false }}
+  {{- range ($status.conditions | default list) }}
+    {{- if and (eq .type "Ready") (eq .status "True") }}
+      {{- $ready = true }}
+    {{- end }}
+  {{- end }}
+  {{- $checkReady = set $checkReady $key $ready }}
+{{- end }}
+
+{{- $confidentialReady := true }}
+{{- if $state.confidentialEnabled }}
+  {{- $confidentialReady = false }}
+  {{- $entry := get $observed "runtimeclass-confidential-sandbox" | default dict }}
+  {{- $resource := $entry.resource | default dict }}
+  {{- $status := $resource.status | default dict }}
+  {{- range ($status.conditions | default list) }}
+    {{- if and (eq .type "Ready") (eq .status "True") }}
+      {{- $confidentialReady = true }}
+    {{- end }}
+  {{- end }}
+{{- end }}
+
+{{- $ready := and
+  (get $checkReady "namespace")
+  (get $checkReady "ec2nodeclass")
+  (get $checkReady "nodepool")
+  (get $checkReady "runtimeclass-isolated-sandbox")
+  (get $checkReady "startup-daemonset")
+  $confidentialReady
+}}
+
+{{- $state = set $state "status" (dict
+  "ready" $ready
+  "namespace" $state.namespace
+  "nodePoolName" $state.karpenter.nodePoolName
+  "nodeClassName" $state.karpenter.nodeClassName
+  "runtimeClassName" "isolated-sandbox"
+  "kubernetesVersion" $state.kubernetesVersion
+  "kubernetesPatch" $state.kubernetesPatch
+  "architecture" $state.karpenter.architecture
+) }}

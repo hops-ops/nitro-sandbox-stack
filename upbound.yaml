@@ -1,0 +1,27 @@
+apiVersion: meta.dev.upbound.io/v2alpha1
+kind: Project
+metadata:
+  name: nitro-sandbox-stack
+spec:
+  dependsOn:
+  - apiVersion: pkg.crossplane.io/v1
+    kind: Function
+    package: xpkg.crossplane.io/crossplane-contrib/function-auto-ready
+    version: '^v0'
+  - apiVersion: pkg.crossplane.io/v1
+    kind: Provider
+    package: xpkg.crossplane.io/crossplane-contrib/provider-kubernetes
+    version: '^v1'
+  description: |
+    Installs AWS Nitro Sandbox RuntimeClasses and provisions Karpenter nodes
+    with Nitro Enclaves enabled on self-managed EKS.
+  license: Apache-2.0
+  maintainer: Patrick Lee Scott <pat@patscott.io>
+  readme: |
+    # nitro-sandbox-stack
+
+    NitroSandboxStack creates isolated-sandbox and confidential-sandbox
+    RuntimeClasses and a Karpenter NodePool whose nodes enable Nitro Enclaves
+    and install the AWS Nitro Sandbox runtime.
+  repository: ghcr.io/hops-ops/nitro-sandbox-stack
+  source: github.com/hops-ops/nitro-sandbox-stack

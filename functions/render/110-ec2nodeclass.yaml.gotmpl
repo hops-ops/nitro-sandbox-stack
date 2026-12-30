@@ -1,0 +1,48 @@
+# code: language=yaml
+#
+# Karpenter EC2NodeClass with Nitro Enclaves enabled.
+# Requires self-managed OSS Karpenter that supports spec.enclaveOptions.
+# EKS Auto Mode is unsupported.
+#
+
+---
+apiVersion: kubernetes.m.crossplane.io/v1alpha1
+kind: Object
+metadata:
+  name: {{ $state.name }}-ec2nodeclass
+  annotations:
+    {{ setResourceNameAnnotation "ec2nodeclass" }}
+  labels: {{ $state.labels | toJson }}
+spec:
+  managementPolicies: {{ $state.managementPolicies | toJson }}
+  forProvider:
+    manifest:
+      apiVersion: karpenter.k8s.aws/v1
+      kind: EC2NodeClass
+      metadata:
+        name: {{ $state.karpenter.nodeClassName }}
+        labels: {{ $state.labels | toJson }}
+      spec:
+        role: {{ $state.karpenter.role | quote }}
+        amiFamily: {{ $state.karpenter.amiFamily | quote }}
+        amiSelectorTerms:
+          {{- toYaml $state.karpenter.amiSelectorTerms | nindent 10 }}
+        subnetSelectorTerms:
+          {{- toYaml $state.karpenter.subnetSelectorTerms | nindent 10 }}
+        securityGroupSelectorTerms:
+          {{- toYaml $state.karpenter.securityGroupSelectorTerms | nindent 10 }}
+        enclaveOptions:
+          enabled: true
+        blockDeviceMappings:
+          - deviceName: /dev/xvda
+            ebs:
+              volumeSize: {{ $state.karpenter.rootVolumeSize | quote }}
+              volumeType: gp3
+              encrypted: true
+              deleteOnTermination: true
+        userData: {{ $state.karpenter.userData | quote }}
+        tags:
+          {{- toYaml $state.karpenter.tags | nindent 10 }}
+  providerConfigRef:
+    name: {{ $state.kubernetesProviderConfigRef.name }}
+    kind: {{ $state.kubernetesProviderConfigRef.kind }}

@@ -1,0 +1,255 @@
+apiVersion: apiextensions.crossplane.io/v2
+kind: CompositeResourceDefinition
+metadata:
+  name: nitrosandboxstacks.hops.ops.com.ai
+spec:
+  group: hops.ops.com.ai
+  names:
+    kind: NitroSandboxStack
+    plural: nitrosandboxstacks
+  scope: Namespaced
+  defaultCompositeDeletePolicy: Foreground
+  versions:
+  - name: v1alpha1
+    referenceable: true
+    served: true
+    schema:
+      openAPIV3Schema:
+        description: |
+          NitroSandboxStack creates AWS Nitro Sandbox RuntimeClasses and a
+          Karpenter NodePool whose nodes enable Nitro Enclaves and install the
+          AWS Nitro Sandbox runtime. Requires Kubernetes 1.36 or later and
+          self-managed OSS Karpenter. EKS Auto Mode is not supported.
+        type: object
+        properties:
+          spec:
+            description: NitroSandboxStackSpec defines the desired state of NitroSandboxStack.
+            type: object
+            properties:
+              clusterName:
+                description: Name of the target cluster. Used as the default for kubernetesProviderConfigRef.name.
+                type: string
+              namespace:
+                description: Namespace for the startup-taint remover. Defaults to nitro-sandbox-system.
+                type: string
+              managementPolicies:
+                description: Management policies for all composed resources. Defaults to ["*"].
+                type: array
+                items:
+                  type: string
+                default:
+                - "*"
+              labels:
+                description: Custom labels applied to all managed resources.
+                type: object
+                additionalProperties:
+                  type: string
+                x-kubernetes-preserve-unknown-fields: true
+              kubernetesProviderConfigRef:
+                description: Reference to the Kubernetes ProviderConfig. Defaults to clusterName.
+                type: object
+                properties:
+                  name:
+                    type: string
+                  kind:
+                    type: string
+                    enum:
+                    - ProviderConfig
+                    - ClusterProviderConfig
+              kubernetesVersion:
+                description: Cluster Kubernetes minor version. Nitro Sandboxes require 1.36 or later. Defaults to 1.36.
+                type: string
+                enum:
+                - "1.36"
+                - "1.37"
+              kubernetesPatch:
+                description: Guest-image Kubernetes patch version. Defaults to 1.36.5 for 1.36 and 1.37.1 for 1.37.
+                type: string
+              guestReleaseDate:
+                description: AWS guest-image release date used in the published S3 path. Defaults to 2026-11-06.
+                type: string
+              firecrackerVersion:
+                description: Firecracker release installed on sandbox nodes. Must be v1.18.0 or later. Defaults to v1.19.0.
+                type: string
+              bootstrapScript:
+                description: Optional replacement for the node bootstrap script. Omit to use the stack script that follows the AWS install steps.
+                type: string
+              runtimeClasses:
+                description: RuntimeClass selection. isolated-sandbox is always created.
+                type: object
+                properties:
+                  confidential:
+                    description: Create the confidential-sandbox RuntimeClass. Defaults to true.
+                    type: boolean
+                    default: true
+              karpenter:
+                description: Karpenter capacity for Nitro Sandbox nodes. role is required.
+                type: object
+                properties:
+                  role:
+                    description: IAM node role name used by the EC2NodeClass.
+                    type: string
+                  clusterName:
+                    description: Cluster name used for Karpenter discovery tags. Defaults to spec.clusterName.
+                    type: string
+                  nodePoolName:
+                    description: NodePool name. Defaults to hops-nitro.
+                    type: string
+                  nodeClassName:
+                    description: EC2NodeClass name. Defaults to hops-nitro-sandbox.
+                    type: string
+                  amiFamily:
+                    description: EC2NodeClass amiFamily. Defaults to AL2023.
+                    type: string
+                  amiSelectorTerms:
+                    description: EC2NodeClass amiSelectorTerms. Defaults to alias al2023@latest. The selected AMI must be Amazon Linux 2023; the bootstrap requires kernel 6.18.51 or newer.
+                    type: array
+                    items:
+                      type: object
+                      x-kubernetes-preserve-unknown-fields: true
+                  userData:
+                    description: Optional replacement EC2NodeClass userData. Omit to install the Nitro Sandbox runtime with the stack bootstrap script.
+                    type: string
+                  subnetSelectorTerms:
+                    description: EC2NodeClass subnetSelectorTerms. Defaults to karpenter.sh/discovery=<clusterName>.
+                    type: array
+                    items:
+                      type: object
+                      x-kubernetes-preserve-unknown-fields: true
+                  securityGroupSelectorTerms:
+                    description: EC2NodeClass securityGroupSelectorTerms. Defaults to karpenter.sh/discovery=<clusterName>.
+                    type: array
+                    items:
+                      type: object
+                      x-kubernetes-preserve-unknown-fields: true
+                  instanceFamilies:
+                    description: Nitro instance families. Defaults to Graviton c7g, m7g, r7g, c8g, and m8g. Set architecture to amd64 to default to c7i, m7i, r7i, c8i, and m8i.
+                    type: array
+                    items:
+                      type: string
+                  includeMetal:
+                    description: Allow .metal instance sizes. Defaults to false.
+                    type: boolean
+                    default: false
+                  capacityTypes:
+                    description: Karpenter capacity types. Defaults to ["on-demand"].
+                    type: array
+                    items:
+                      type: string
+                  architecture:
+                    description: Node architecture. Defaults to arm64.
+                    type: string
+                    enum:
+                    - amd64
+                    - arm64
+                    default: arm64
+                  minCPU:
+                    description: Minimum instance vCPU count. Defaults to 4. Nitro Sandboxes exclude the smallest sizes in most families, and the sandbox memory pool reserves most of node memory.
+                    type: integer
+                    default: 4
+                  rootVolumeSize:
+                    description: Root volume size. Defaults to 40Gi so the guest disk image fits.
+                    type: string
+                  limits:
+                    description: NodePool resource limits.
+                    type: object
+                    properties:
+                      cpu:
+                        type: string
+                      memory:
+                        type: string
+                  disruption:
+                    description: Karpenter disruption policy.
+                    type: object
+                    properties:
+                      consolidationPolicy:
+                        type: string
+                        enum:
+                        - WhenEmpty
+                        - WhenEmptyOrUnderutilized
+                      consolidateAfter:
+                        type: string
+                  labels:
+                    description: Extra labels applied to sandbox nodes.
+                    type: object
+                    additionalProperties:
+                      type: string
+                    x-kubernetes-preserve-unknown-fields: true
+                  taint:
+                    description: Permanent taint applied to sandbox nodes. The startup taint uses a different key.
+                    type: object
+                    properties:
+                      key:
+                        type: string
+                      value:
+                        type: string
+                      effect:
+                        type: string
+                        enum:
+                        - NoSchedule
+                        - PreferNoSchedule
+                        - NoExecute
+                  requirements:
+                    description: Complete replacement for the default Karpenter requirements.
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        key:
+                          type: string
+                        operator:
+                          type: string
+                          enum:
+                          - In
+                          - NotIn
+                          - Exists
+                          - DoesNotExist
+                          - Gt
+                          - Lt
+                          - Gte
+                          - Lte
+                        values:
+                          type: array
+                          items:
+                            type: string
+                      required:
+                      - key
+                      - operator
+                  tags:
+                    description: Extra tags applied to launched EC2 instances.
+                    type: object
+                    additionalProperties:
+                      type: string
+                    x-kubernetes-preserve-unknown-fields: true
+                required:
+                - role
+            required:
+            - clusterName
+            - karpenter
+            x-kubernetes-validations:
+            - rule: "has(self.karpenter.role) && self.karpenter.role != ''"
+              message: spec.karpenter.role is required
+          status:
+            description: NitroSandboxStackStatus defines the observed state.
+            type: object
+            properties:
+              ready:
+                description: True when the RuntimeClasses, NodePool, EC2NodeClass, and startup DaemonSet are Ready.
+                type: boolean
+              namespace:
+                type: string
+              nodePoolName:
+                type: string
+              nodeClassName:
+                type: string
+              runtimeClassName:
+                description: Default isolated RuntimeClass name.
+                type: string
+              kubernetesVersion:
+                type: string
+              kubernetesPatch:
+                type: string
+              architecture:
+                type: string
+        required:
+        - spec
