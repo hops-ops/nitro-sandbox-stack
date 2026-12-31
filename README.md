@@ -31,7 +31,7 @@ false. Node userData follows the AWS install steps and the
 - download and signature-verify the AWS Nitro Sandboxes runtime
 - download the matched guest EIF and disk image and check the published SHA-256
 - install Firecracker and jailer v1.19.0
-- point kubelet at the `cri-proxy` socket through a nodeadm drop-in
+- write the nodeadm drop-in before `nodeadm-run`, then re-run nodeadm after the runtime install so containerd loads the `isolated-sandbox` handler and kubelet uses the `cri-proxy` socket
 
 ## Prerequisites
 

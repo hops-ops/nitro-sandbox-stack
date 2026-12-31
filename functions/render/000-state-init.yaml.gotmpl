@@ -222,6 +222,7 @@ install -m 0755 "${workdir}/release-${FIRECRACKER_VERSION}-${FC_ARCH}/jailer-${F
 
 cat >/etc/containerd/nitro-sandbox.toml <<'EOF'
 kernel_path = "/var/lib/nitro-sandbox-images/latest.eif"
+kubeconfig_path = "/var/lib/kubelet/kubeconfig"
 cpu_overcommit = true
 pcie_slots = 110
 data_base_dir = "/var/lib/nitro-sandbox"
@@ -259,8 +260,11 @@ After=cri-proxy.service
 PartOf=cri-proxy.service
 EOF
 
-# nodeadm regenerates containerd and kubelet config on boot. Drop-ins in
-# /etc/eks/nodeadm.d merge after user data and are the supported override.
+# nodeadm-config caches NodeConfig before cloud-init, and nodeadm-run skips
+# the config phase unless that cache is stale. The kernel service writes the
+# runtime handlers before nodeadm-run. This file adds the kubelet endpoint
+# once the proxy binary is installed. Pointing kubelet at the proxy before
+# the binary exists would keep the node from registering.
 cat >/etc/eks/nodeadm.d/10-pod-isolation.yaml <<'EOF'
 apiVersion: node.eks.aws/v1alpha1
 kind: NodeConfig
@@ -289,18 +293,37 @@ EOF
 systemctl daemon-reload
 systemctl enable cri-proxy.service
 
-# nodeadm starts containerd while this install runs. The runtime handlers are
-# in a nodeadm drop-in written above, so containerd must be restarted after
-# that file exists. Otherwise kubelet reports that isolated-sandbox is not
-# configured.
-for _ in $(seq 1 150); do
-  if systemctl is-active --quiet containerd; then
+# Wait until the first nodeadm run has finished. The oneshot is inactive
+# both before it starts and after it exits, so wait for its exit timestamp.
+# Re-running nodeadm while that join is still in progress races it.
+for _ in $(seq 1 180); do
+  nodeadm_state=$(systemctl show -p ActiveState --value nodeadm-run.service || true)
+  nodeadm_exit=$(systemctl show -p ExecMainExitTimestamp --value nodeadm-run.service || true)
+  if [ -n "$nodeadm_exit" ] && [ "$nodeadm_exit" != "n/a" ] && [ "$nodeadm_state" != "activating" ] && [ "$nodeadm_state" != "active" ]; then
     break
   fi
   sleep 2
 done
+
+# Restarting containerd only reloads the config nodeadm already wrote.
+# Re-run nodeadm so it regenerates containerd and kubelet config from the
+# drop-in, including the isolated-sandbox runtime handler.
+/usr/bin/nodeadm init \
+  --config-source imds://user-data \
+  --config-source file:///etc/eks/nodeadm.d/ \
+  --config-cache /run/eks/nodeadm/config.json
+
+if ! grep -q 'runtimes.isolated-sandbox' /etc/containerd/config.toml; then
+  log "containerd config is missing the isolated-sandbox runtime"
+  exit 1
+fi
+if ! grep -q 'cri-proxy.sock' /etc/kubernetes/kubelet/config.json; then
+  log "kubelet config is not pointed at the cri-proxy socket"
+  exit 1
+fi
+
 systemctl restart containerd
-systemctl start cri-proxy.service
+systemctl restart cri-proxy.service
 for _ in $(seq 1 60); do
   if [ -S /run/nitro-sandbox/cri-proxy.sock ]; then
     break
@@ -312,10 +335,7 @@ if [ ! -S /run/nitro-sandbox/cri-proxy.sock ]; then
   exit 1
 fi
 
-# nodeadm may already have started kubelet against containerd.
-if systemctl is-active --quiet kubelet; then
-  systemctl restart kubelet
-fi
+systemctl restart kubelet
 
 touch /var/lib/nitro-sandbox/bootstrap.done
 log "Nitro Sandbox runtime installed"
@@ -349,7 +369,7 @@ log "Nitro Sandbox runtime installed"
   # The runtime install downloads a 2GiB guest disk, so it runs beside
   # nodeadm. Blocking nodeadm on that download exceeds Karpenter's
   # 15 minute registration window and the node never joins.
-  {{- $userData = printf "#!/bin/bash\nset -euxo pipefail\nexec > >(tee -a /var/log/nitro-sandbox-bootstrap.log) 2>&1\ninstall -d -m 0755 /usr/local/sbin /var/lib/nitro-sandbox\ncat >/usr/local/sbin/nitro-sandbox-kernel <<'KERNEL'\n#!/bin/bash\nset -euxo pipefail\nMIN_KERNEL=6.18.51\nMEMPOOL=95%%-1G\nkernel_ok() {\n  local rel major minor patch rest\n  rel=$(uname -r)\n  major=${rel%%%%.*}\n  rest=${rel#*.}\n  minor=${rest%%%%.*}\n  patch=${rest#*.}\n  patch=${patch%%%%[!0-9]*}\n  if [ \"$major\" -gt 6 ]; then return 0; fi\n  if [ \"$major\" -eq 6 ] && [ \"$minor\" -gt 18 ]; then return 0; fi\n  if [ \"$major\" -eq 6 ] && [ \"$minor\" -eq 18 ] && [ \"$patch\" -ge 51 ]; then return 0; fi\n  return 1\n}\nneed_reboot=0\nif ! kernel_ok; then\n  dnf install -y \"kernel6.18 >= 1:${MIN_KERNEL}\"\n  need_reboot=1\nfi\nif ! grep -q \"nitro_enclaves.mempool=${MEMPOOL}\" /proc/cmdline; then\n  grubby --update-kernel=ALL --args=\"nitro_enclaves.mempool=${MEMPOOL}\"\n  need_reboot=1\nfi\nif [ \"$need_reboot\" -eq 1 ]; then\n  reboot\n  exit 0\nfi\nKERNEL\nchmod 0755 /usr/local/sbin/nitro-sandbox-kernel\ncat >/usr/local/sbin/nitro-sandbox-bootstrap <<'BOOTSTRAP'\n%s\nBOOTSTRAP\nchmod 0755 /usr/local/sbin/nitro-sandbox-bootstrap\ncat >/etc/systemd/system/nitro-sandbox-kernel.service <<'EOF'\n[Unit]\nDescription=Apply the Nitro Sandbox kernel and memory pool before nodeadm\nAfter=network-online.target\nWants=network-online.target\nBefore=nodeadm-run.service\n\n[Service]\nType=oneshot\nExecStart=/usr/local/sbin/nitro-sandbox-kernel\nRemainAfterExit=yes\nStandardOutput=append:/var/log/nitro-sandbox-bootstrap.log\nStandardError=append:/var/log/nitro-sandbox-bootstrap.log\n\n[Install]\nWantedBy=multi-user.target\nEOF\ncat >/etc/systemd/system/nitro-sandbox-bootstrap.service <<'EOF'\n[Unit]\nDescription=Install the Nitro Sandbox runtime\nAfter=network-online.target nitro-sandbox-kernel.service\nWants=network-online.target nitro-sandbox-kernel.service\nConditionPathExists=!/var/lib/nitro-sandbox/bootstrap.done\n\n[Service]\nType=oneshot\nExecStart=/usr/local/sbin/nitro-sandbox-bootstrap\nRemainAfterExit=yes\nStandardOutput=append:/var/log/nitro-sandbox-bootstrap.log\nStandardError=append:/var/log/nitro-sandbox-bootstrap.log\n\n[Install]\nWantedBy=multi-user.target\nEOF\nsystemctl daemon-reload\nsystemctl enable nitro-sandbox-kernel.service nitro-sandbox-bootstrap.service\n/usr/local/sbin/nitro-sandbox-kernel\n" $bootstrap }}
+  {{- $userData = printf "#!/bin/bash\nset -euxo pipefail\nexec > >(tee -a /var/log/nitro-sandbox-bootstrap.log) 2>&1\ninstall -d -m 0755 /usr/local/sbin /var/lib/nitro-sandbox\ncat >/usr/local/sbin/nitro-sandbox-kernel <<'KERNEL'\n#!/bin/bash\nset -euxo pipefail\nMIN_KERNEL=6.18.51\nMEMPOOL=95%%-1G\nkernel_ok() {\n  local rel major minor patch rest\n  rel=$(uname -r)\n  major=${rel%%%%.*}\n  rest=${rel#*.}\n  minor=${rest%%%%.*}\n  patch=${rest#*.}\n  patch=${patch%%%%[!0-9]*}\n  if [ \"$major\" -gt 6 ]; then return 0; fi\n  if [ \"$major\" -eq 6 ] && [ \"$minor\" -gt 18 ]; then return 0; fi\n  if [ \"$major\" -eq 6 ] && [ \"$minor\" -eq 18 ] && [ \"$patch\" -ge 51 ]; then return 0; fi\n  return 1\n}\nneed_reboot=0\nif ! kernel_ok; then\n  dnf install -y \"kernel6.18 >= 1:${MIN_KERNEL}\"\n  need_reboot=1\nfi\nif ! grep -q \"nitro_enclaves.mempool=${MEMPOOL}\" /proc/cmdline; then\n  grubby --update-kernel=ALL --args=\"nitro_enclaves.mempool=${MEMPOOL}\"\n  need_reboot=1\nfi\nif [ \"$need_reboot\" -eq 1 ]; then\n  reboot\n  exit 0\nfi\ninstall -d -m 0755 /etc/eks/nodeadm.d\nif [ -f /var/lib/nitro-sandbox/bootstrap.done ] && [ -x /usr/bin/containerd-shim-nitro-sandbox-v2 ]; then\n  endpoint=1\nelse\n  endpoint=0\nfi\n{\n  echo \"apiVersion: node.eks.aws/v1alpha1\"\n  echo \"kind: NodeConfig\"\n  echo \"spec:\"\n  echo \"  containerd:\"\n  echo \"    config: |\"\n  echo \"      [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.isolated-sandbox]\"\n  echo \"      runtime_type = \\\"io.containerd.nitro-sandbox.v2\\\"\"\n  echo \"      sandboxer = \\\"shim\\\"\"\n  echo \"      privileged_without_host_devices = true\"\n  echo \"      [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.confidential-sandbox]\"\n  echo \"      runtime_type = \\\"io.containerd.nitro-sandbox.v2\\\"\"\n  echo \"      sandboxer = \\\"shim\\\"\"\n  echo \"      privileged_without_host_devices = true\"\n  echo \"      [plugins.'io.containerd.cri.v1.images']\"\n  echo \"      discard_unpacked_layers = false\"\n  echo \"  kubelet:\"\n  if [ \"$endpoint\" -eq 1 ]; then\n    echo \"    config:\"\n    echo \"      containerRuntimeEndpoint: \\\"unix:///run/nitro-sandbox/cri-proxy.sock\\\"\"\n  fi\n  echo \"    flags:\"\n  echo \"      - \\\"--node-labels=eks.amazonaws.com/nitro-sandbox=true\\\"\"\n} >/etc/eks/nodeadm.d/10-pod-isolation.yaml\nKERNEL\nchmod 0755 /usr/local/sbin/nitro-sandbox-kernel\ncat >/usr/local/sbin/nitro-sandbox-bootstrap <<'BOOTSTRAP'\n%s\nBOOTSTRAP\nchmod 0755 /usr/local/sbin/nitro-sandbox-bootstrap\ncat >/etc/systemd/system/nitro-sandbox-kernel.service <<'EOF'\n[Unit]\nDescription=Apply the Nitro Sandbox kernel and memory pool before nodeadm\nAfter=network-online.target\nWants=network-online.target\nBefore=nodeadm-run.service\n\n[Service]\nType=oneshot\nExecStart=/usr/local/sbin/nitro-sandbox-kernel\nRemainAfterExit=yes\nStandardOutput=append:/var/log/nitro-sandbox-bootstrap.log\nStandardError=append:/var/log/nitro-sandbox-bootstrap.log\n\n[Install]\nWantedBy=multi-user.target\nEOF\ncat >/etc/systemd/system/nitro-sandbox-bootstrap.service <<'EOF'\n[Unit]\nDescription=Install the Nitro Sandbox runtime\nAfter=network-online.target nitro-sandbox-kernel.service\nWants=network-online.target nitro-sandbox-kernel.service\nConditionPathExists=!/var/lib/nitro-sandbox/bootstrap.done\n\n[Service]\nType=oneshot\nExecStart=/usr/local/sbin/nitro-sandbox-bootstrap\nRemainAfterExit=yes\nStandardOutput=append:/var/log/nitro-sandbox-bootstrap.log\nStandardError=append:/var/log/nitro-sandbox-bootstrap.log\n\n[Install]\nWantedBy=multi-user.target\nEOF\nsystemctl daemon-reload\nsystemctl enable nitro-sandbox-kernel.service nitro-sandbox-bootstrap.service\n/usr/local/sbin/nitro-sandbox-kernel\n" $bootstrap }}
 {{- end }}
 
 {{- $karpenter := dict

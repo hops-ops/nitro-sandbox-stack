@@ -129,6 +129,7 @@ install -m 0755 "${workdir}/release-${FIRECRACKER_VERSION}-${FC_ARCH}/jailer-${F
 
 cat >/etc/containerd/nitro-sandbox.toml <<'EOF'
 kernel_path = "/var/lib/nitro-sandbox-images/latest.eif"
+kubeconfig_path = "/var/lib/kubelet/kubeconfig"
 cpu_overcommit = true
 pcie_slots = 110
 data_base_dir = "/var/lib/nitro-sandbox"
@@ -166,8 +167,11 @@ After=cri-proxy.service
 PartOf=cri-proxy.service
 EOF
 
-# nodeadm regenerates containerd and kubelet config on boot. Drop-ins in
-# /etc/eks/nodeadm.d merge after user data and are the supported override.
+# nodeadm-config caches NodeConfig before cloud-init, and nodeadm-run skips
+# the config phase unless that cache is stale. The kernel service writes the
+# runtime handlers before nodeadm-run. This file adds the kubelet endpoint
+# once the proxy binary is installed. Pointing kubelet at the proxy before
+# the binary exists would keep the node from registering.
 cat >/etc/eks/nodeadm.d/10-pod-isolation.yaml <<'EOF'
 apiVersion: node.eks.aws/v1alpha1
 kind: NodeConfig
@@ -196,18 +200,37 @@ EOF
 systemctl daemon-reload
 systemctl enable cri-proxy.service
 
-# nodeadm starts containerd while this install runs. The runtime handlers are
-# in a nodeadm drop-in written above, so containerd must be restarted after
-# that file exists. Otherwise kubelet reports that isolated-sandbox is not
-# configured.
-for _ in $(seq 1 150); do
-  if systemctl is-active --quiet containerd; then
+# Wait until the first nodeadm run has finished. The oneshot is inactive
+# both before it starts and after it exits, so wait for its exit timestamp.
+# Re-running nodeadm while that join is still in progress races it.
+for _ in $(seq 1 180); do
+  nodeadm_state=$(systemctl show -p ActiveState --value nodeadm-run.service || true)
+  nodeadm_exit=$(systemctl show -p ExecMainExitTimestamp --value nodeadm-run.service || true)
+  if [ -n "$nodeadm_exit" ] && [ "$nodeadm_exit" != "n/a" ] && [ "$nodeadm_state" != "activating" ] && [ "$nodeadm_state" != "active" ]; then
     break
   fi
   sleep 2
 done
+
+# Restarting containerd only reloads the config nodeadm already wrote.
+# Re-run nodeadm so it regenerates containerd and kubelet config from the
+# drop-in, including the isolated-sandbox runtime handler.
+/usr/bin/nodeadm init \
+  --config-source imds://user-data \
+  --config-source file:///etc/eks/nodeadm.d/ \
+  --config-cache /run/eks/nodeadm/config.json
+
+if ! grep -q 'runtimes.isolated-sandbox' /etc/containerd/config.toml; then
+  log "containerd config is missing the isolated-sandbox runtime"
+  exit 1
+fi
+if ! grep -q 'cri-proxy.sock' /etc/kubernetes/kubelet/config.json; then
+  log "kubelet config is not pointed at the cri-proxy socket"
+  exit 1
+fi
+
 systemctl restart containerd
-systemctl start cri-proxy.service
+systemctl restart cri-proxy.service
 for _ in $(seq 1 60); do
   if [ -S /run/nitro-sandbox/cri-proxy.sock ]; then
     break
@@ -219,10 +242,7 @@ if [ ! -S /run/nitro-sandbox/cri-proxy.sock ]; then
   exit 1
 fi
 
-# nodeadm may already have started kubelet against containerd.
-if systemctl is-active --quiet kubelet; then
-  systemctl restart kubelet
-fi
+systemctl restart kubelet
 
 touch /var/lib/nitro-sandbox/bootstrap.done
 log "Nitro Sandbox runtime installed"
