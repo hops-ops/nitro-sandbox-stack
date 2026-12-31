@@ -100,6 +100,60 @@ if ! kubectl get runtimeclass isolated-sandbox; then
   exit 1
 fi
 
+echo "creating Nitro node launcher pod"
+kubectl delete pod nitro-node-launcher -n nitro-e2e --ignore-not-found --wait=true >/dev/null 2>&1 || true
+cat <<'EOF' | kubectl apply -f -
+apiVersion: v1
+kind: Pod
+metadata:
+  name: nitro-node-launcher
+  namespace: nitro-e2e
+spec:
+  restartPolicy: Always
+  nodeSelector:
+    nitro.hops.ops.com.ai/enabled: "true"
+  tolerations:
+  - key: nitro.hops.ops.com.ai/enabled
+    operator: Equal
+    value: "true"
+    effect: NoSchedule
+  - key: nitro.hops.ops.com.ai/enabled-not-ready
+    operator: Equal
+    value: "true"
+    effect: NoSchedule
+  containers:
+  - name: pause
+    image: public.ecr.aws/amazonlinux/amazonlinux:2023
+    command: ["sleep", "3600"]
+    resources:
+      requests:
+        cpu: 10m
+        memory: 32Mi
+EOF
+
+echo "waiting for a Nitro node to finish bootstrap"
+i=0
+while [ "$i" -lt 180 ]; do
+  if kubectl get nodes -l nitro.hops.ops.com.ai/enabled=true --no-headers 2>/dev/null | grep -q ' Ready ' \
+    && ! kubectl get nodes -l nitro.hops.ops.com.ai/enabled=true -o json | grep -q 'enabled-not-ready'; then
+    echo "Nitro node bootstrap finished"
+    break
+  fi
+  if [ $((i % 6)) -eq 0 ]; then
+    echo "waiting for startup taint removal"
+    kubectl get nodes -l nitro.hops.ops.com.ai/enabled=true -o wide || true
+    kubectl -n nitro-sandbox-system logs -l app=nitro-sandbox-startup --tail=40 || true
+  fi
+  i=$((i + 1))
+  sleep 5
+done
+if kubectl get nodes -l nitro.hops.ops.com.ai/enabled=true -o json | grep -q 'enabled-not-ready' \
+  || ! kubectl get nodes -l nitro.hops.ops.com.ai/enabled=true --no-headers 2>/dev/null | grep -q Ready; then
+  echo "FAIL: Nitro node did not finish bootstrap"
+  dump_diagnostics
+  exit 1
+fi
+
 echo "creating Nitro Sandbox probe pod"
 kubectl delete pod nitro-sandbox-probe -n nitro-e2e --ignore-not-found --wait=true >/dev/null 2>&1 || true
 if ! cat <<'EOF' | kubectl apply -f -
@@ -238,7 +292,7 @@ _items = [
                 autoUpgrade.channel = "Rapid"
             }
             defaultConditions = ["Ready"]
-            timeoutSeconds = 3600
+            timeoutSeconds = 5400
             cleanupTimeoutSeconds = 1500
             setupTimeoutSeconds = 900
             skipDelete = False
@@ -635,19 +689,14 @@ _items = [
                             }
                             spec = {
                                 backoffLimit = 0
-                                activeDeadlineSeconds = 4200
+                                activeDeadlineSeconds = 5100
                                 template = {
                                     spec = {
                                         serviceAccountName = "nitro-e2e"
                                         restartPolicy = "Never"
-                                        # The verify Job has no RuntimeClass, so it
-                                        # must tolerate the Nitro taint itself.
-                                        # Selecting the Nitro pool lets this
-                                        # non-sandbox pod launch the node before
-                                        # the isolated-sandbox probe is created.
-                                        nodeSelector = {
-                                            "nitro.hops.ops.com.ai/enabled" = "true"
-                                        }
+                                        # The verify Job stays off the Nitro node
+                                        # so a bootstrap reboot cannot kill it.
+                                        # A separate launcher pod selects that pool.
                                         tolerations = [
                                             {
                                                 key = "nitro.hops.ops.com.ai/enabled"

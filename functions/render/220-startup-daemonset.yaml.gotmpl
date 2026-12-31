@@ -133,7 +133,13 @@ spec:
                 set -eu
                 while [ ! -S /host/run/nitro-sandbox/cri-proxy.sock ]; do
                   echo "waiting for cri-proxy socket"
-                  sleep 2
+                  if [ -f /host/var/log/nitro-sandbox-bootstrap.log ]; then
+                    tail -n 20 /host/var/log/nitro-sandbox-bootstrap.log || true
+                  else
+                    echo "bootstrap log is not present yet"
+                  fi
+                  ls -l /host/run/nitro-sandbox || true
+                  sleep 10
                 done
                 kubectl taint node "$NODE_NAME" {{ $state.karpenter.startupTaintKey }}:{{ $state.karpenter.taint.effect }}- || true
                 echo "removed startup taint from $NODE_NAME"
@@ -141,6 +147,8 @@ spec:
               volumeMounts:
               - name: run
                 mountPath: /host/run
+              - name: varlog
+                mountPath: /host/var/log
               resources:
                 requests:
                   cpu: 10m
@@ -152,6 +160,9 @@ spec:
             - name: run
               hostPath:
                 path: /run
+            - name: varlog
+              hostPath:
+                path: /var/log
   providerConfigRef:
     name: {{ $state.kubernetesProviderConfigRef.name }}
     kind: {{ $state.kubernetesProviderConfigRef.kind }}

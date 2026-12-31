@@ -71,7 +71,7 @@ jobs:
         [
           "eksclusters.aws.hops.ops.com.ai"
         ]
-      timeout-minutes: 80
+      timeout-minutes: 120
       cleanup-timeout-minutes: 30
       delete-extra-resources-timeout-minutes: 20
 
@@ -80,7 +80,7 @@ jobs:
   e2e-live-diagnostics:
     name: e2e-live-diagnostics
     runs-on: ubuntu-latest
-    timeout-minutes: 100
+    timeout-minutes: 140
     permissions:
       id-token: write
       contents: read
@@ -119,6 +119,8 @@ jobs:
             kubectl -n nitro-e2e describe pod || true
             kubectl get runtimeclass isolated-sandbox -o yaml || true
             kubectl -n nitro-sandbox-system get pods,daemonsets -o wide || true
+            kubectl -n nitro-sandbox-system logs -l app=nitro-sandbox-startup --tail=80 || true
+            kubectl get nodes -o custom-columns='NAME:.metadata.name,READY:.status.conditions[?(@.type=="Ready")].status,MEM:.status.capacity.memory,TAINTS:.spec.taints[*].key' || true
           }
           seen=""
           i=0

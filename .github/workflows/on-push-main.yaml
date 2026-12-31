@@ -64,7 +64,7 @@ jobs:
         [
           "eksclusters.aws.hops.ops.com.ai"
         ]
-      timeout-minutes: 80
+      timeout-minutes: 120
       cleanup-timeout-minutes: 30
       delete-extra-resources-timeout-minutes: 20
 
