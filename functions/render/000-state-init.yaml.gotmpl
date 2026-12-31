@@ -254,6 +254,8 @@ EOF
 
 cat >/etc/systemd/system/kubelet.service.d/restart-with-cri-proxy.conf <<'EOF'
 [Unit]
+Wants=cri-proxy.service
+After=cri-proxy.service
 PartOf=cri-proxy.service
 EOF
 
@@ -287,10 +289,28 @@ EOF
 systemctl daemon-reload
 systemctl enable cri-proxy.service
 
-# If nodeadm already started kubelet against containerd, restart onto the proxy.
+# nodeadm starts containerd while this install runs. Wait for it, then start
+# the proxy before kubelet is switched onto the proxy socket.
+for _ in $(seq 1 150); do
+  if systemctl is-active --quiet containerd; then
+    break
+  fi
+  sleep 2
+done
+systemctl start cri-proxy.service
+for _ in $(seq 1 60); do
+  if [ -S /run/nitro-sandbox/cri-proxy.sock ]; then
+    break
+  fi
+  sleep 1
+done
+if [ ! -S /run/nitro-sandbox/cri-proxy.sock ]; then
+  log "cri-proxy socket did not appear"
+  exit 1
+fi
+
+# nodeadm may already have started kubelet against containerd.
 if systemctl is-active --quiet kubelet; then
-  systemctl restart containerd || true
-  systemctl restart cri-proxy.service
   systemctl restart kubelet
 fi
 
@@ -322,7 +342,11 @@ log "Nitro Sandbox runtime installed"
   # Karpenter AL2023 wraps a plain shell script and merges it with its
   # NodeConfig. A nested MIME document is easy to drop during that merge,
   # and the node then joins without the sandbox runtime.
-  {{- $userData = printf "#!/bin/bash\nset -euxo pipefail\nexec > >(tee -a /var/log/nitro-sandbox-bootstrap.log) 2>&1\ninstall -d -m 0755 /usr/local/sbin /var/lib/nitro-sandbox\ncat >/usr/local/sbin/nitro-sandbox-bootstrap <<'BOOTSTRAP'\n%s\nBOOTSTRAP\nchmod 0755 /usr/local/sbin/nitro-sandbox-bootstrap\ncat >/etc/systemd/system/nitro-sandbox-bootstrap.service <<'EOF'\n[Unit]\nDescription=Install the Nitro Sandbox runtime before nodeadm\nAfter=network-online.target\nWants=network-online.target\nBefore=nodeadm-run.service\nConditionPathExists=!/var/lib/nitro-sandbox/bootstrap.done\n\n[Service]\nType=oneshot\nExecStart=/usr/local/sbin/nitro-sandbox-bootstrap\nRemainAfterExit=yes\nStandardOutput=append:/var/log/nitro-sandbox-bootstrap.log\nStandardError=append:/var/log/nitro-sandbox-bootstrap.log\n\n[Install]\nWantedBy=multi-user.target\nEOF\nsystemctl daemon-reload\nsystemctl enable nitro-sandbox-bootstrap.service\n/usr/local/sbin/nitro-sandbox-bootstrap\n" $bootstrap }}
+  # Kernel and mempool setup must finish before nodeadm joins the node.
+  # The runtime install downloads a 2GiB guest disk, so it runs beside
+  # nodeadm. Blocking nodeadm on that download exceeds Karpenter's
+  # 15 minute registration window and the node never joins.
+  {{- $userData = printf "#!/bin/bash\nset -euxo pipefail\nexec > >(tee -a /var/log/nitro-sandbox-bootstrap.log) 2>&1\ninstall -d -m 0755 /usr/local/sbin /var/lib/nitro-sandbox\ncat >/usr/local/sbin/nitro-sandbox-kernel <<'KERNEL'\n#!/bin/bash\nset -euxo pipefail\nMIN_KERNEL=6.18.51\nMEMPOOL=95%%-1G\nkernel_ok() {\n  local rel major minor patch rest\n  rel=$(uname -r)\n  major=${rel%%%%.*}\n  rest=${rel#*.}\n  minor=${rest%%%%.*}\n  patch=${rest#*.}\n  patch=${patch%%%%[!0-9]*}\n  if [ \"$major\" -gt 6 ]; then return 0; fi\n  if [ \"$major\" -eq 6 ] && [ \"$minor\" -gt 18 ]; then return 0; fi\n  if [ \"$major\" -eq 6 ] && [ \"$minor\" -eq 18 ] && [ \"$patch\" -ge 51 ]; then return 0; fi\n  return 1\n}\nneed_reboot=0\nif ! kernel_ok; then\n  dnf install -y \"kernel6.18 >= 1:${MIN_KERNEL}\"\n  need_reboot=1\nfi\nif ! grep -q \"nitro_enclaves.mempool=${MEMPOOL}\" /proc/cmdline; then\n  grubby --update-kernel=ALL --args=\"nitro_enclaves.mempool=${MEMPOOL}\"\n  need_reboot=1\nfi\nif [ \"$need_reboot\" -eq 1 ]; then\n  reboot\n  exit 0\nfi\nKERNEL\nchmod 0755 /usr/local/sbin/nitro-sandbox-kernel\ncat >/usr/local/sbin/nitro-sandbox-bootstrap <<'BOOTSTRAP'\n%s\nBOOTSTRAP\nchmod 0755 /usr/local/sbin/nitro-sandbox-bootstrap\ncat >/etc/systemd/system/nitro-sandbox-kernel.service <<'EOF'\n[Unit]\nDescription=Apply the Nitro Sandbox kernel and memory pool before nodeadm\nAfter=network-online.target\nWants=network-online.target\nBefore=nodeadm-run.service\n\n[Service]\nType=oneshot\nExecStart=/usr/local/sbin/nitro-sandbox-kernel\nRemainAfterExit=yes\nStandardOutput=append:/var/log/nitro-sandbox-bootstrap.log\nStandardError=append:/var/log/nitro-sandbox-bootstrap.log\n\n[Install]\nWantedBy=multi-user.target\nEOF\ncat >/etc/systemd/system/nitro-sandbox-bootstrap.service <<'EOF'\n[Unit]\nDescription=Install the Nitro Sandbox runtime\nAfter=network-online.target nitro-sandbox-kernel.service\nWants=network-online.target nitro-sandbox-kernel.service\nConditionPathExists=!/var/lib/nitro-sandbox/bootstrap.done\n\n[Service]\nType=oneshot\nExecStart=/usr/local/sbin/nitro-sandbox-bootstrap\nRemainAfterExit=yes\nStandardOutput=append:/var/log/nitro-sandbox-bootstrap.log\nStandardError=append:/var/log/nitro-sandbox-bootstrap.log\n\n[Install]\nWantedBy=multi-user.target\nEOF\nsystemctl daemon-reload\nsystemctl enable nitro-sandbox-kernel.service nitro-sandbox-bootstrap.service\n/usr/local/sbin/nitro-sandbox-kernel\n" $bootstrap }}
 {{- end }}
 
 {{- $karpenter := dict

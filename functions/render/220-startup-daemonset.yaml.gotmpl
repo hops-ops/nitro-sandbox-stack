@@ -141,7 +141,13 @@ spec:
                   ls -l /host/run/nitro-sandbox || true
                   sleep 10
                 done
-                kubectl taint node "$NODE_NAME" {{ $state.karpenter.startupTaintKey }}:{{ $state.karpenter.taint.effect }}- || true
+                while kubectl get node "$NODE_NAME" -o jsonpath='{.spec.taints}' | grep -q '{{ $state.karpenter.startupTaintKey }}'; do
+                  if kubectl taint node "$NODE_NAME" {{ $state.karpenter.startupTaintKey }}:{{ $state.karpenter.taint.effect }}-; then
+                    break
+                  fi
+                  echo "retrying startup taint removal"
+                  sleep 5
+                done
                 echo "removed startup taint from $NODE_NAME"
                 sleep infinity
               volumeMounts:

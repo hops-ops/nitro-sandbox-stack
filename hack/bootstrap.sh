@@ -161,6 +161,8 @@ EOF
 
 cat >/etc/systemd/system/kubelet.service.d/restart-with-cri-proxy.conf <<'EOF'
 [Unit]
+Wants=cri-proxy.service
+After=cri-proxy.service
 PartOf=cri-proxy.service
 EOF
 
@@ -194,10 +196,28 @@ EOF
 systemctl daemon-reload
 systemctl enable cri-proxy.service
 
-# If nodeadm already started kubelet against containerd, restart onto the proxy.
+# nodeadm starts containerd while this install runs. Wait for it, then start
+# the proxy before kubelet is switched onto the proxy socket.
+for _ in $(seq 1 150); do
+  if systemctl is-active --quiet containerd; then
+    break
+  fi
+  sleep 2
+done
+systemctl start cri-proxy.service
+for _ in $(seq 1 60); do
+  if [ -S /run/nitro-sandbox/cri-proxy.sock ]; then
+    break
+  fi
+  sleep 1
+done
+if [ ! -S /run/nitro-sandbox/cri-proxy.sock ]; then
+  log "cri-proxy socket did not appear"
+  exit 1
+fi
+
+# nodeadm may already have started kubelet against containerd.
 if systemctl is-active --quiet kubelet; then
-  systemctl restart containerd || true
-  systemctl restart cri-proxy.service
   systemctl restart kubelet
 fi
 

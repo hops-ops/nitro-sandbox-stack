@@ -133,7 +133,7 @@ EOF
 
 echo "waiting for a Nitro node to finish bootstrap"
 i=0
-while [ "$i" -lt 180 ]; do
+while [ "$i" -lt 300 ]; do
   if kubectl get nodes -l nitro.hops.ops.com.ai/enabled=true --no-headers 2>/dev/null | grep -q ' Ready ' \
     && ! kubectl get nodes -l nitro.hops.ops.com.ai/enabled=true -o json | grep -q 'enabled-not-ready'; then
     echo "Nitro node bootstrap finished"
@@ -697,20 +697,22 @@ _items = [
                                         # The verify Job stays off the Nitro node
                                         # so a bootstrap reboot cannot kill it.
                                         # A separate launcher pod selects that pool.
-                                        tolerations = [
-                                            {
-                                                key = "nitro.hops.ops.com.ai/enabled"
-                                                operator = "Equal"
-                                                value = "true"
-                                                effect = "NoSchedule"
+                                        affinity = {
+                                            nodeAffinity = {
+                                                requiredDuringSchedulingIgnoredDuringExecution = {
+                                                    nodeSelectorTerms = [
+                                                        {
+                                                            matchExpressions = [
+                                                                {
+                                                                    key = "nitro.hops.ops.com.ai/enabled"
+                                                                    operator = "DoesNotExist"
+                                                                }
+                                                            ]
+                                                        }
+                                                    ]
+                                                }
                                             }
-                                            {
-                                                key = "nitro.hops.ops.com.ai/enabled-not-ready"
-                                                operator = "Equal"
-                                                value = "true"
-                                                effect = "NoSchedule"
-                                            }
-                                        ]
+                                        }
                                         containers = [
                                             {
                                                 name = "verify"
