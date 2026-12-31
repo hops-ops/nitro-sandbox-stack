@@ -289,14 +289,17 @@ EOF
 systemctl daemon-reload
 systemctl enable cri-proxy.service
 
-# nodeadm starts containerd while this install runs. Wait for it, then start
-# the proxy before kubelet is switched onto the proxy socket.
+# nodeadm starts containerd while this install runs. The runtime handlers are
+# in a nodeadm drop-in written above, so containerd must be restarted after
+# that file exists. Otherwise kubelet reports that isolated-sandbox is not
+# configured.
 for _ in $(seq 1 150); do
   if systemctl is-active --quiet containerd; then
     break
   fi
   sleep 2
 done
+systemctl restart containerd
 systemctl start cri-proxy.service
 for _ in $(seq 1 60); do
   if [ -S /run/nitro-sandbox/cri-proxy.sock ]; then
