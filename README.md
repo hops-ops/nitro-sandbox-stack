@@ -135,9 +135,9 @@ for a verification Job. That Job:
 1. Starts a pod with `runtimeClassName: isolated-sandbox` and CPU and memory
    requests. The pending pod is what asks Karpenter to provision a node from
    NodePool `hops-nitro` with Nitro Enclaves enabled.
-2. Requires the pod to complete on that node.
+2. Requires the pod to run on that node.
 3. Requires the host kernel to be 6.18.51 or newer.
-4. Compares the guest `uname -r` to the host node's `status.nodeInfo.kernelVersion`.
+4. Reads the guest `uname -r` from the running sandbox, using container logs or `kubectl exec`, and compares it to the host node's `status.nodeInfo.kernelVersion`.
 
 The test fails if the pod never schedules, if Karpenter does not create the
 node, or if the guest kernel matches the host kernel.
