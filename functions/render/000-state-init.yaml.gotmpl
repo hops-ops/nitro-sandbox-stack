@@ -178,11 +178,16 @@ curl --fail --silent --show-error --location --retry 5 \
 
 openssl dgst -sha384 -verify "${workdir}/nitro-sandboxes-runtime-v1.pub" \
   -signature "${workdir}/SHA256SUM.sig" "${workdir}/SHA256SUM"
+# The signed manifest covers the archive and each binary, so extract before
+# checksumming. The archive also contains a SHA256SUM with different contents;
+# restore the downloaded manifest AWS signed before running sha256sum.
+cp "${workdir}/SHA256SUM" "${workdir}/SHA256SUM.signed"
+tar -xzf "${workdir}/nitro-sandboxes-runtime.tar.gz" -C "$workdir"
+cp "${workdir}/SHA256SUM.signed" "${workdir}/SHA256SUM"
 (
   cd "$workdir"
   sha256sum -c SHA256SUM
 )
-tar -xzf "${workdir}/nitro-sandboxes-runtime.tar.gz" -C "$workdir" containerd-shim-nitro-sandbox-v2
 install -m 0755 "${workdir}/containerd-shim-nitro-sandbox-v2" /usr/bin/containerd-shim-nitro-sandbox-v2
 
 # Guest image is a matched EIF + disk pair. Verify the published sha256 sidecar.
