@@ -305,6 +305,11 @@ for _ in $(seq 1 180); do
   sleep 2
 done
 
+# Start the proxy before nodeadm restarts kubelet. nodeadm writes the
+# user kubelet config to config.json.d/40-nodeadm.conf. The base
+# config.json keeps the default containerd endpoint.
+systemctl start cri-proxy.service
+
 # Restarting containerd only reloads the config nodeadm already wrote.
 # Re-run nodeadm so it regenerates containerd and kubelet config from the
 # drop-in, including the isolated-sandbox runtime handler.
@@ -317,7 +322,7 @@ if ! grep -q 'runtimes.isolated-sandbox' /etc/containerd/config.toml; then
   log "containerd config is missing the isolated-sandbox runtime"
   exit 1
 fi
-if ! grep -q 'cri-proxy.sock' /etc/kubernetes/kubelet/config.json; then
+if ! grep -q 'cri-proxy.sock' /etc/kubernetes/kubelet/config.json.d/40-nodeadm.conf; then
   log "kubelet config is not pointed at the cri-proxy socket"
   exit 1
 fi
