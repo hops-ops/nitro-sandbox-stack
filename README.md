@@ -41,9 +41,12 @@ false. Node userData follows the AWS install steps and the
    `hops-ops/aws-eks-cluster` installs Karpenter 1.15.5. EKS Auto Mode is not
    supported by this stack.
 4. [`aws-eks-cluster`](https://github.com/hops-ops/aws-eks-cluster) selects
-   subnets by ID and does not apply the `karpenter.sh/discovery` tag, so set
-   `spec.karpenter.subnetSelectorTerms` and
-   `spec.karpenter.securityGroupSelectorTerms` when targeting those clusters.
+   subnets by ID and does not apply the `karpenter.sh/discovery` tag. Set
+   `spec.karpenter.subnetSelectorTerms` to those subnet IDs. Security groups
+   default to `aws:eks:cluster-name=<clusterName>`, which that stack applies
+   to the cluster security group. Override
+   `spec.karpenter.securityGroupSelectorTerms` when the cluster uses a
+   different tag.
 
 ## Usage
 

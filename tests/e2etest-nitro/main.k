@@ -125,7 +125,7 @@ spec:
       echo "GUEST_UNAME=$(uname -a)"
       echo "GUEST_KERNEL=$(uname -r)"
       echo "GUEST_PRODUCT=$(cat /sys/class/dmi/id/product_name 2>/dev/null || true)"
-      echo "GUEST_DISKS=$(ls /sys/block | tr '\n' ' ')"
+      echo "GUEST_DISKS=$(ls /sys/block | tr '\\n' ' ')"
     resources:
       requests:
         cpu: "1"
@@ -640,6 +640,28 @@ _items = [
                                     spec = {
                                         serviceAccountName = "nitro-e2e"
                                         restartPolicy = "Never"
+                                        # The verify Job has no RuntimeClass, so it
+                                        # must tolerate the Nitro taint itself.
+                                        # Selecting the Nitro pool lets this
+                                        # non-sandbox pod launch the node before
+                                        # the isolated-sandbox probe is created.
+                                        nodeSelector = {
+                                            "nitro.hops.ops.com.ai/enabled" = "true"
+                                        }
+                                        tolerations = [
+                                            {
+                                                key = "nitro.hops.ops.com.ai/enabled"
+                                                operator = "Equal"
+                                                value = "true"
+                                                effect = "NoSchedule"
+                                            }
+                                            {
+                                                key = "nitro.hops.ops.com.ai/enabled-not-ready"
+                                                operator = "Equal"
+                                                value = "true"
+                                                effect = "NoSchedule"
+                                            }
+                                        ]
                                         containers = [
                                             {
                                                 name = "verify"

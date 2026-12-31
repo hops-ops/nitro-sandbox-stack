@@ -34,6 +34,20 @@ _items = [
                         spec = {
                             role = "my-cluster-node"
                             enclaveOptions.enabled = True
+                            securityGroupSelectorTerms = [
+                                {
+                                    tags = {
+                                        "aws:eks:cluster-name" = "my-cluster"
+                                    }
+                                }
+                            ]
+                            subnetSelectorTerms = [
+                                {
+                                    tags = {
+                                        "karpenter.sh/discovery" = "my-cluster"
+                                    }
+                                }
+                            ]
                         }
                     }
                 }
@@ -75,6 +89,20 @@ _items = [
                         metadata.name = "isolated-sandbox"
                         handler = "isolated-sandbox"
                         overhead.podFixed.memory = "256Mi"
+                        scheduling = {
+                            nodeSelector = {
+                                "eks.amazonaws.com/nitro-sandbox" = "true"
+                                "nitro.hops.ops.com.ai/enabled" = "true"
+                            }
+                            tolerations = [
+                                {
+                                    key = "nitro.hops.ops.com.ai/enabled"
+                                    operator = "Equal"
+                                    value = "true"
+                                    effect = "NoSchedule"
+                                }
+                            ]
+                        }
                     }
                 }
                 {

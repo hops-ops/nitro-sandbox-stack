@@ -295,9 +295,13 @@ log "Nitro Sandbox runtime installed"
 {{- end }}
 
 {{- $discoveryTags := dict "karpenter.sh/discovery" $karpenterClusterName }}
+# aws-eks-cluster tags the cluster security group with aws:eks:cluster-name and
+# does not apply karpenter.sh/discovery to subnets. Callers on those clusters
+# pass subnet IDs. The security group default matches the cluster tag.
+{{- $clusterTags := dict "aws:eks:cluster-name" $karpenterClusterName }}
 {{- $amiSelectorTerms := $karpenterSpec.amiSelectorTerms | default (list (dict "alias" "al2023@latest")) }}
 {{- $subnetSelectorTerms := $karpenterSpec.subnetSelectorTerms | default (list (dict "tags" $discoveryTags)) }}
-{{- $securityGroupSelectorTerms := $karpenterSpec.securityGroupSelectorTerms | default (list (dict "tags" $discoveryTags)) }}
+{{- $securityGroupSelectorTerms := $karpenterSpec.securityGroupSelectorTerms | default (list (dict "tags" $clusterTags)) }}
 
 {{- $confidentialEnabled := true }}
 {{- $rcSpec := $spec.runtimeClasses | default dict }}

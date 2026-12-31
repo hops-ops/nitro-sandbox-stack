@@ -111,13 +111,13 @@ spec:
                     description: Optional replacement EC2NodeClass userData. Omit to install the Nitro Sandbox runtime with the stack bootstrap script.
                     type: string
                   subnetSelectorTerms:
-                    description: EC2NodeClass subnetSelectorTerms. Defaults to karpenter.sh/discovery=<clusterName>.
+                    description: EC2NodeClass subnetSelectorTerms. Defaults to karpenter.sh/discovery=<clusterName>. aws-eks-cluster does not apply that tag, so pass subnet IDs for those clusters.
                     type: array
                     items:
                       type: object
                       x-kubernetes-preserve-unknown-fields: true
                   securityGroupSelectorTerms:
-                    description: EC2NodeClass securityGroupSelectorTerms. Defaults to karpenter.sh/discovery=<clusterName>.
+                    description: EC2NodeClass securityGroupSelectorTerms. Defaults to aws:eks:cluster-name=<clusterName>, which aws-eks-cluster applies to the cluster security group.
                     type: array
                     items:
                       type: object
