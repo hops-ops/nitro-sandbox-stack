@@ -1,0 +1,11 @@
+apiVersion: hops.ops.com.ai/v1alpha1
+kind: NitroSandboxStack
+metadata:
+  name: nitro
+  namespace: default
+spec:
+  clusterName: production-cluster
+  runtimeClasses:
+    confidential: false
+  karpenter:
+    role: production-cluster-node

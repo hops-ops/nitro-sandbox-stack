@@ -1,0 +1,78 @@
+# code: language=yaml
+#
+# RuntimeClasses matching the EKS Auto Mode names.
+# isolated-sandbox is always created. confidential-sandbox is created unless
+# spec.runtimeClasses.confidential is false.
+#
+
+---
+apiVersion: kubernetes.m.crossplane.io/v1alpha1
+kind: Object
+metadata:
+  name: {{ $state.name }}-runtimeclass-isolated-sandbox
+  annotations:
+    {{ setResourceNameAnnotation "runtimeclass-isolated-sandbox" }}
+  labels: {{ $state.labels | toJson }}
+spec:
+  managementPolicies: {{ $state.managementPolicies | toJson }}
+  forProvider:
+    manifest:
+      apiVersion: node.k8s.io/v1
+      kind: RuntimeClass
+      metadata:
+        name: isolated-sandbox
+        labels: {{ $state.labels | toJson }}
+      handler: isolated-sandbox
+      overhead:
+        podFixed:
+          memory: 256Mi
+          eks.amazonaws.com/nitro-sandbox: "1"
+      scheduling:
+        nodeSelector:
+          eks.amazonaws.com/nitro-sandbox: "true"
+          nitro.hops.ops.com.ai/enabled: "true"
+        tolerations:
+        - key: {{ $state.karpenter.taint.key }}
+          operator: Equal
+          value: {{ $state.karpenter.taint.value | quote }}
+          effect: {{ $state.karpenter.taint.effect }}
+  providerConfigRef:
+    name: {{ $state.kubernetesProviderConfigRef.name }}
+    kind: {{ $state.kubernetesProviderConfigRef.kind }}
+
+{{- if $state.confidentialEnabled }}
+---
+apiVersion: kubernetes.m.crossplane.io/v1alpha1
+kind: Object
+metadata:
+  name: {{ $state.name }}-runtimeclass-confidential-sandbox
+  annotations:
+    {{ setResourceNameAnnotation "runtimeclass-confidential-sandbox" }}
+  labels: {{ $state.labels | toJson }}
+spec:
+  managementPolicies: {{ $state.managementPolicies | toJson }}
+  forProvider:
+    manifest:
+      apiVersion: node.k8s.io/v1
+      kind: RuntimeClass
+      metadata:
+        name: confidential-sandbox
+        labels: {{ $state.labels | toJson }}
+      handler: confidential-sandbox
+      overhead:
+        podFixed:
+          memory: 512Mi
+          eks.amazonaws.com/nitro-sandbox: "1"
+      scheduling:
+        nodeSelector:
+          eks.amazonaws.com/nitro-sandbox: "true"
+          nitro.hops.ops.com.ai/enabled: "true"
+        tolerations:
+        - key: {{ $state.karpenter.taint.key }}
+          operator: Equal
+          value: {{ $state.karpenter.taint.value | quote }}
+          effect: {{ $state.karpenter.taint.effect }}
+  providerConfigRef:
+    name: {{ $state.kubernetesProviderConfigRef.name }}
+    kind: {{ $state.kubernetesProviderConfigRef.kind }}
+{{- end }}

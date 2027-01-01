@@ -1,0 +1,179 @@
+name: on-pr
+
+on:
+  pull_request:
+    branches:
+      - main
+    types:
+      - labeled
+      - opened
+      - reopened
+      - synchronize
+    paths:
+      - 'renovate.json'
+      - '.github/workflows/**'
+      - '.github/scripts/**'
+      - 'apis/**'
+      - 'examples/**'
+      - 'tests/**'
+      - 'functions/**'
+      - 'upbound.yaml'
+      - 'README.md'
+      - 'Makefile'
+
+permissions:
+  packages: write
+  contents: write
+  issues: write
+  pull-requests: write
+  id-token: write
+
+jobs:
+  validate:
+    uses: hops-ops/workflows-crossplane/.github/workflows/validate.yaml@v3.2.0
+    with:
+      examples: |
+        [
+          { "example": "examples/nitrosandboxstacks/minimal.yaml" },
+          { "example": "examples/nitrosandboxstacks/standard.yaml" },
+          { "example": "examples/nitrosandboxstacks/amd64.yaml" },
+          { "example": "examples/nitrosandboxstacks/confidential.yaml" }
+        ]
+      api_path: apis/nitrosandboxstacks
+      error_on_missing_schemas: true
+
+  test:
+    uses: hops-ops/workflows-crossplane/.github/workflows/test.yaml@v3.2.0
+
+  e2e:
+    uses: hops-ops/workflows-crossplane/.github/workflows/e2e.yaml@v3.2.0
+    with:
+      aws: true
+      aws-use-oidc: true
+      aws-account-id: "034489662075"
+      aws-region: us-east-2
+      aws-role-duration-seconds: 7200
+      write-env-files: true
+      env-vars: |
+        {
+          "ADMIN_ROLE_ARN": "${{ vars.ADMIN_ROLE_ARN || 'arn:aws:iam::034489662075:role/aws-reserved/sso.amazonaws.com/us-east-2/AWSReservedSSO_AdminAccess_e8d960044a7864f6' }}",
+          "PRIVATE_SUBNET_ID_A": "${{ vars.PRIVATE_SUBNET_ID_A || 'subnet-0ba2f584c25e9435d' }}",
+          "PRIVATE_SUBNET_ID_B": "${{ vars.PRIVATE_SUBNET_ID_B || 'subnet-02e4d512f8859e684' }}",
+          "GITHUB_RUN_ID": "${{ github.run_id }}"
+        }
+      # Keep the EKS cluster until Kubernetes objects are gone. Deleting the
+      # cluster during failure debug removes the API those objects need.
+      debug-resource-types: |
+        [
+          "nitrosandboxstacks.hops.ops.com.ai"
+        ]
+      delete-extra-resources: |
+        [
+          "eksclusters.aws.hops.ops.com.ai"
+        ]
+      timeout-minutes: 120
+      cleanup-timeout-minutes: 30
+      delete-extra-resources-timeout-minutes: 20
+
+  # Prints verifier output while the cluster still exists. The e2e job deletes
+  # the cluster before leftover-cleanup can read pod logs.
+  e2e-live-diagnostics:
+    name: e2e-live-diagnostics
+    runs-on: ubuntu-latest
+    timeout-minutes: 140
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Configure AWS Credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: arn:aws:iam::034489662075:role/hops-github-actions
+          aws-region: us-east-2
+          role-duration-seconds: 7200
+      - name: Print live Nitro Sandbox diagnostics
+        run: |
+          set -eu
+          if ! command -v kubectl >/dev/null 2>&1; then
+            mkdir -p "$HOME/bin"
+            curl -fsSL -o "$HOME/bin/kubectl" "https://dl.k8s.io/release/$(curl -fsSL https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+            chmod +x "$HOME/bin/kubectl"
+            export PATH="$HOME/bin:$PATH"
+          fi
+          dump_cluster() {
+            cluster="$1"
+            echo "=== live diagnostics for $cluster $(date -u +%H:%M:%S) ==="
+            aws eks update-kubeconfig --name "$cluster" --region "$AWS_REGION" >/dev/null
+            kubectl -n nitro-e2e logs job/nitro-sandbox-verify --tail=200 || true
+            echo "=== persisted verifier log ==="
+            kubectl -n nitro-e2e get configmap nitro-e2e-verify-result -o go-template='{{index .data "verify.log"}}{{"\n"}}' || true
+            kubectl -n nitro-e2e get configmap nitro-e2e-diagnostics -o go-template='{{index .data "report"}}{{"\n"}}' || true
+            kubectl get events -A --sort-by=.lastTimestamp || true
+            kubectl get nodes -o wide || true
+            kubectl get nodepool,ec2nodeclass,nodeclaim -o wide || true
+            kubectl describe nodepool hops-nitro || true
+            kubectl describe nodeclaim -l karpenter.sh/nodepool=hops-nitro || true
+            kubectl get ec2nodeclass hops-nitro-sandbox -o yaml || true
+            kubectl logs -n karpenter -l app.kubernetes.io/name=karpenter --tail=200 || true
+            kubectl -n nitro-e2e get pods -o wide || true
+            kubectl -n nitro-e2e describe pod || true
+            kubectl get runtimeclass isolated-sandbox -o yaml || true
+            kubectl -n nitro-sandbox-system get pods,daemonsets -o wide || true
+            kubectl -n nitro-sandbox-system logs -l app=nitro-sandbox-startup --tail=80 || true
+            kubectl get nodes -o custom-columns='NAME:.metadata.name,READY:.status.conditions[?(@.type=="Ready")].status,MEM:.status.capacity.memory,TAINTS:.spec.taints[*].key' || true
+          }
+          seen=""
+          i=0
+          while [ "$i" -lt 90 ]; do
+            clusters=$(aws eks list-clusters --query 'clusters' --output text | tr '\t' '\n' | awk '/^e2e-nitro-/' || true)
+            for cluster in $clusters; do
+              status=$(aws eks describe-cluster --name "$cluster" --query 'cluster.status' --output text 2>/dev/null || echo GONE)
+              if [ "$status" = "ACTIVE" ]; then
+                dump_cluster "$cluster" || true
+                seen="$cluster"
+              fi
+            done
+            if [ -n "$seen" ] && [ -z "$clusters" ]; then
+              break
+            fi
+            i=$((i + 1))
+            sleep 60
+          done
+          if [ -z "$seen" ]; then
+            echo "No active e2e-nitro cluster appeared for live diagnostics"
+          fi
+
+  leftover-cleanup:
+    name: leftover-cleanup
+    needs:
+      - e2e
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      id-token: write
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Configure AWS Credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: arn:aws:iam::034489662075:role/hops-github-actions
+          aws-region: us-east-2
+          role-duration-seconds: 3600
+      - name: Delete leftover e2e-nitro clusters and nodes
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/leftover-cleanup.sh
+
+  publish:
+    needs:
+      - validate
+      - test
+      - e2e
+    uses: hops-ops/workflows-crossplane/.github/workflows/publish.yaml@v3.2.0
+    secrets: inherit
+    with:
+      tag: pr-${{ github.event.pull_request.number }}-${{ github.sha }}

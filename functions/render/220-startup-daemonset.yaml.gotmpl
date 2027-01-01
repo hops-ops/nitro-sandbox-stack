@@ -1,0 +1,179 @@
+# code: language=yaml
+#
+# Remove the startup taint after the CRI proxy socket exists.
+# The permanent sandbox taint stays in place.
+#
+
+---
+apiVersion: kubernetes.m.crossplane.io/v1alpha1
+kind: Object
+metadata:
+  name: {{ $state.name }}-startup-sa
+  annotations:
+    {{ setResourceNameAnnotation "startup-sa" }}
+  labels: {{ $state.labels | toJson }}
+spec:
+  managementPolicies: {{ $state.managementPolicies | toJson }}
+  forProvider:
+    manifest:
+      apiVersion: v1
+      kind: ServiceAccount
+      metadata:
+        name: nitro-sandbox-startup
+        namespace: {{ $state.namespace }}
+        labels: {{ $state.labels | toJson }}
+  providerConfigRef:
+    name: {{ $state.kubernetesProviderConfigRef.name }}
+    kind: {{ $state.kubernetesProviderConfigRef.kind }}
+---
+apiVersion: kubernetes.m.crossplane.io/v1alpha1
+kind: Object
+metadata:
+  name: {{ $state.name }}-startup-role
+  annotations:
+    {{ setResourceNameAnnotation "startup-role" }}
+  labels: {{ $state.labels | toJson }}
+spec:
+  managementPolicies: {{ $state.managementPolicies | toJson }}
+  forProvider:
+    manifest:
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRole
+      metadata:
+        name: {{ $state.name }}-nitro-sandbox-startup
+        labels: {{ $state.labels | toJson }}
+      rules:
+      - apiGroups: [""]
+        resources: ["nodes"]
+        verbs: ["get", "patch"]
+  providerConfigRef:
+    name: {{ $state.kubernetesProviderConfigRef.name }}
+    kind: {{ $state.kubernetesProviderConfigRef.kind }}
+---
+apiVersion: kubernetes.m.crossplane.io/v1alpha1
+kind: Object
+metadata:
+  name: {{ $state.name }}-startup-binding
+  annotations:
+    {{ setResourceNameAnnotation "startup-binding" }}
+  labels: {{ $state.labels | toJson }}
+spec:
+  managementPolicies: {{ $state.managementPolicies | toJson }}
+  forProvider:
+    manifest:
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRoleBinding
+      metadata:
+        name: {{ $state.name }}-nitro-sandbox-startup
+        labels: {{ $state.labels | toJson }}
+      roleRef:
+        apiGroup: rbac.authorization.k8s.io
+        kind: ClusterRole
+        name: {{ $state.name }}-nitro-sandbox-startup
+      subjects:
+      - kind: ServiceAccount
+        name: nitro-sandbox-startup
+        namespace: {{ $state.namespace }}
+  providerConfigRef:
+    name: {{ $state.kubernetesProviderConfigRef.name }}
+    kind: {{ $state.kubernetesProviderConfigRef.kind }}
+---
+apiVersion: kubernetes.m.crossplane.io/v1alpha1
+kind: Object
+metadata:
+  name: {{ $state.name }}-startup-daemonset
+  annotations:
+    {{ setResourceNameAnnotation "startup-daemonset" }}
+  labels: {{ $state.labels | toJson }}
+spec:
+  managementPolicies: {{ $state.managementPolicies | toJson }}
+  forProvider:
+    manifest:
+      apiVersion: apps/v1
+      kind: DaemonSet
+      metadata:
+        name: nitro-sandbox-startup
+        namespace: {{ $state.namespace }}
+        labels: {{ $state.labels | toJson }}
+      spec:
+        selector:
+          matchLabels:
+            app: nitro-sandbox-startup
+        template:
+          metadata:
+            labels:
+              app: nitro-sandbox-startup
+          spec:
+            serviceAccountName: nitro-sandbox-startup
+            nodeSelector:
+              nitro.hops.ops.com.ai/enabled: "true"
+            tolerations:
+            - key: {{ $state.karpenter.taint.key }}
+              operator: Equal
+              value: {{ $state.karpenter.taint.value | quote }}
+              effect: {{ $state.karpenter.taint.effect }}
+            - key: {{ $state.karpenter.startupTaintKey }}
+              operator: Equal
+              value: "true"
+              effect: {{ $state.karpenter.taint.effect }}
+            containers:
+            - name: startup
+              image: docker.io/alpine/k8s:1.33.4
+              imagePullPolicy: IfNotPresent
+              securityContext:
+                privileged: true
+              env:
+              - name: NODE_NAME
+                valueFrom:
+                  fieldRef:
+                    fieldPath: spec.nodeName
+              command: ["sh", "-c"]
+              args:
+              - |
+                set -eu
+                while [ ! -S /host/run/nitro-sandbox/cri-proxy.sock ] || [ ! -f /host/var/lib/nitro-sandbox/bootstrap.done ]; do
+                  echo "waiting for cri-proxy socket and runtime install"
+                  if [ -f /host/var/log/nitro-sandbox-bootstrap.log ]; then
+                    tail -n 20 /host/var/log/nitro-sandbox-bootstrap.log || true
+                  else
+                    echo "bootstrap log is not present yet"
+                  fi
+                  ls -l /host/run/nitro-sandbox || true
+                  sleep 10
+                done
+                while kubectl get node "$NODE_NAME" -o jsonpath='{.spec.taints}' | grep -q '{{ $state.karpenter.startupTaintKey }}'; do
+                  if kubectl taint node "$NODE_NAME" {{ $state.karpenter.startupTaintKey }}:{{ $state.karpenter.taint.effect }}-; then
+                    break
+                  fi
+                  echo "retrying startup taint removal"
+                  sleep 5
+                done
+                echo "removed startup taint from $NODE_NAME"
+                sleep infinity
+              volumeMounts:
+              - name: run
+                mountPath: /host/run
+              - name: varlog
+                mountPath: /host/var/log
+              - name: varlib
+                mountPath: /host/var/lib
+              resources:
+                requests:
+                  cpu: 10m
+                  memory: 32Mi
+                limits:
+                  cpu: 100m
+                  memory: 64Mi
+            volumes:
+            - name: run
+              hostPath:
+                path: /run
+            - name: varlog
+              hostPath:
+                path: /var/log
+            - name: varlib
+              hostPath:
+                path: /var/lib
+  providerConfigRef:
+    name: {{ $state.kubernetesProviderConfigRef.name }}
+    kind: {{ $state.kubernetesProviderConfigRef.kind }}

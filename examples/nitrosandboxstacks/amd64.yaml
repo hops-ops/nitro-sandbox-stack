@@ -1,0 +1,16 @@
+apiVersion: hops.ops.com.ai/v1alpha1
+kind: NitroSandboxStack
+metadata:
+  name: nitro
+  namespace: default
+spec:
+  clusterName: production-cluster
+  kubernetesVersion: "1.36"
+  karpenter:
+    role: production-cluster-node
+    architecture: amd64
+    instanceFamilies:
+    - c7i
+    - m7i
+    - r7i
+    minCPU: 4

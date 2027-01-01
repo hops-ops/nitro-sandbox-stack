@@ -1,0 +1,421 @@
+# code: language=yaml
+#
+# Initialize $state with spec defaults for NitroSandboxStack.
+#
+# Sandbox nodes use the EKS-optimized Amazon Linux 2023 AMI, enable Nitro
+# Enclaves through Karpenter EC2NodeClass.spec.enclaveOptions, and install the
+# AWS-published runtime from userData. Kubernetes 1.36 or later is required.
+#
+
+{{- $xr := getCompositeResource . }}
+{{- $spec := $xr.spec | default dict }}
+{{- $metadata := $xr.metadata | default dict }}
+
+{{- $name := $metadata.name | default "nitro-sandbox" }}
+{{- $clusterName := $spec.clusterName | default $name }}
+{{- $namespace := $spec.namespace | default "nitro-sandbox-system" }}
+{{- $managementPolicies := $spec.managementPolicies | default (list "*") }}
+
+{{- $kindKey := printf "hops.ops.com.ai/%s" (lower $xr.kind) }}
+{{- $defaultLabels := dict
+  "hops.ops.com.ai/managed" "true"
+  $kindKey $name
+}}
+{{- $labels := mergeOverwrite (dict) $defaultLabels ($spec.labels | default dict) }}
+
+{{- $k8sProviderConfigRef := $spec.kubernetesProviderConfigRef | default dict }}
+{{- $k8sProviderConfigRef = dict
+  "name" ($k8sProviderConfigRef.name | default $clusterName)
+  "kind" ($k8sProviderConfigRef.kind | default "ProviderConfig")
+}}
+
+{{- $kubernetesVersion := $spec.kubernetesVersion | default "1.36" }}
+{{- $kubernetesPatch := $spec.kubernetesPatch | default "" }}
+{{- if eq $kubernetesPatch "" }}
+  {{- if eq $kubernetesVersion "1.37" }}
+    {{- $kubernetesPatch = "1.37.1" }}
+  {{- else }}
+    {{- $kubernetesPatch = "1.36.5" }}
+  {{- end }}
+{{- end }}
+{{- $guestReleaseDate := $spec.guestReleaseDate | default "2026-11-06" }}
+# renovate: datasource=github-releases depName=firecracker-microvm/firecracker
+{{- $firecrackerVersion := $spec.firecrackerVersion | default "v1.19.0" }}
+
+{{- $karpenterSpec := $spec.karpenter | default dict }}
+{{- $karpenterRole := $karpenterSpec.role | default "" }}
+{{- if eq $karpenterRole "" }}
+  {{- fail "spec.karpenter.role is required" }}
+{{- end }}
+{{- $karpenterClusterName := $karpenterSpec.clusterName | default $clusterName }}
+{{- $includeMetal := false }}
+{{- if hasKey $karpenterSpec "includeMetal" }}
+  {{- $includeMetal = $karpenterSpec.includeMetal }}
+{{- end }}
+{{- $capacityTypes := $karpenterSpec.capacityTypes | default (list "on-demand") }}
+{{- $architecture := $karpenterSpec.architecture | default "arm64" }}
+{{- $defaultFamilies := list "c7g" "m7g" "r7g" "c8g" "m8g" }}
+{{- if eq $architecture "amd64" }}
+  {{- $defaultFamilies = list "c7i" "m7i" "r7i" "c8i" "m8i" }}
+{{- end }}
+{{- $instanceFamilies := $karpenterSpec.instanceFamilies | default $defaultFamilies }}
+{{- $minCPU := $karpenterSpec.minCPU | default 4 }}
+{{- $defaultRequirements := list
+  (dict "key" "kubernetes.io/arch" "operator" "In" "values" (list $architecture))
+  (dict "key" "kubernetes.io/os" "operator" "In" "values" (list "linux"))
+  (dict "key" "karpenter.sh/capacity-type" "operator" "In" "values" $capacityTypes)
+  (dict "key" "karpenter.k8s.aws/instance-family" "operator" "In" "values" $instanceFamilies)
+  (dict "key" "karpenter.k8s.aws/instance-cpu" "operator" "Gte" "values" (list (printf "%d" $minCPU)))
+}}
+{{- if not $includeMetal }}
+  {{- $defaultRequirements = append $defaultRequirements (dict
+    "key" "karpenter.k8s.aws/instance-size"
+    "operator" "NotIn"
+    "values" (list "metal" "metal-24xl" "metal-48xl" "metal-16xl" "metal-32xl")
+  ) }}
+{{- end }}
+{{- $requirements := $karpenterSpec.requirements | default $defaultRequirements }}
+
+{{- $taintSpec := $karpenterSpec.taint | default dict }}
+{{- $taint := dict
+  "key" ($taintSpec.key | default "nitro.hops.ops.com.ai/enabled")
+  "value" ($taintSpec.value | default "true")
+  "effect" ($taintSpec.effect | default "NoSchedule")
+}}
+{{- $startupTaintKey := printf "%s-not-ready" $taint.key }}
+
+{{- $nodeLabels := mergeOverwrite (dict
+  "nitro.hops.ops.com.ai/enabled" "true"
+  "eks.amazonaws.com/nitro-sandbox" "true"
+) ($karpenterSpec.labels | default dict) }}
+
+{{- $bootstrap := $spec.bootstrapScript | default "" }}
+{{- if eq $bootstrap "" }}
+{{- $bootstrap = `#!/bin/bash
+# Prepare an EKS AL2023 node for Nitro Sandboxes.
+# Follows AWS "Create and update a Nitro Sandbox AMI" and the amazon-eks-ami
+# install-pod-isolation provisioner. Runs from Karpenter userData before nodeadm.
+set -euxo pipefail
+
+KUBERNETES_PATCH="__KUBERNETES_PATCH__"
+GUEST_RELEASE_DATE="__GUEST_RELEASE_DATE__"
+FIRECRACKER_VERSION="__FIRECRACKER_VERSION__"
+RUNTIME_BASE="https://d1uvmbvklg8rt.cloudfront.net/latest"
+GUEST_BASE="https://amazon-eks.s3.us-west-2.amazonaws.com/${KUBERNETES_PATCH}/${GUEST_RELEASE_DATE}/nitro-sandbox-guest/linux"
+MIN_KERNEL="6.18.51"
+MEMPOOL="95%-1G"
+IMAGES_DIR="/var/lib/nitro-sandbox-images"
+STATE_DIR="/var/lib/nitro-sandbox"
+
+log() { echo "nitro-sandbox-bootstrap: $*"; }
+
+kernel_ok() {
+  local rel major minor patch
+  rel=$(uname -r)
+  major=${rel%%.*}
+  rest=${rel#*.}
+  minor=${rest%%.*}
+  patch=${rest#*.}
+  patch=${patch%%[!0-9]*}
+  if [ "$major" -gt 6 ]; then return 0; fi
+  if [ "$major" -eq 6 ] && [ "$minor" -gt 18 ]; then return 0; fi
+  if [ "$major" -eq 6 ] && [ "$minor" -eq 18 ] && [ "$patch" -ge 51 ]; then return 0; fi
+  return 1
+}
+
+need_reboot=0
+if ! kernel_ok; then
+  log "host kernel $(uname -r) is older than ${MIN_KERNEL}; installing kernel6.18"
+  dnf install -y "kernel6.18 >= 1:${MIN_KERNEL}"
+  need_reboot=1
+fi
+
+if ! grep -q "nitro_enclaves.mempool=${MEMPOOL}" /proc/cmdline; then
+  log "reserving Nitro Sandbox memory pool ${MEMPOOL}"
+  grubby --update-kernel=ALL --args="nitro_enclaves.mempool=${MEMPOOL}"
+  need_reboot=1
+fi
+
+if [ "$need_reboot" -eq 1 ]; then
+  log "rebooting to apply kernel and memory-pool settings"
+  reboot
+  exit 0
+fi
+
+case "$(uname -m)" in
+  x86_64) RUNTIME_ARCH="x86_64"; GUEST_ARCH="amd64"; FC_ARCH="x86_64" ;;
+  aarch64) RUNTIME_ARCH="aarch64"; GUEST_ARCH="arm64"; FC_ARCH="aarch64" ;;
+  *) log "unsupported architecture $(uname -m)"; exit 1 ;;
+esac
+
+dnf install -y erofs-utils openssl tar gzip
+
+install -d -m 0755 "$IMAGES_DIR" "$STATE_DIR" /etc/containerd /etc/eks/nodeadm.d \
+  /etc/systemd/system/kubelet.service.d /etc/modules-load.d
+
+workdir=$(mktemp -d)
+trap 'rm -rf "$workdir"' EXIT
+
+# Signed runtime release. Verify the detached P-384 signature over SHA256SUM,
+# then the archive and binaries, as documented by AWS.
+cat >"${workdir}/nitro-sandboxes-runtime-v1.pub" <<'EOF'
+-----BEGIN PUBLIC KEY-----
+MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAESqdVXO82n+Zh5+IFLh1xjmxZLkjjZWvf
+DCS927SdVYjP0AZ92XCxS+ucrs9cjuNlTaDARTHov2XVfMVgau8TEPFKGDRmVZXJ
+c25CVihKHLFK8T8hNMIL+fbGcvE2fwIO
+-----END PUBLIC KEY-----
+EOF
+
+curl --fail --silent --show-error --location --retry 5 \
+  --output "${workdir}/nitro-sandboxes-runtime.tar.gz" \
+  "${RUNTIME_BASE}/${RUNTIME_ARCH}/nitro-sandboxes-runtime.tar.gz"
+curl --fail --silent --show-error --location --retry 5 \
+  --output "${workdir}/SHA256SUM" \
+  "${RUNTIME_BASE}/${RUNTIME_ARCH}/SHA256SUM"
+curl --fail --silent --show-error --location --retry 5 \
+  --output "${workdir}/SHA256SUM.sig" \
+  "${RUNTIME_BASE}/${RUNTIME_ARCH}/SHA256SUM.sig"
+
+openssl dgst -sha384 -verify "${workdir}/nitro-sandboxes-runtime-v1.pub" \
+  -signature "${workdir}/SHA256SUM.sig" "${workdir}/SHA256SUM"
+# The signed manifest covers the archive and each binary, so extract before
+# checksumming. The archive also contains a SHA256SUM with different contents;
+# restore the downloaded manifest AWS signed before running sha256sum.
+cp "${workdir}/SHA256SUM" "${workdir}/SHA256SUM.signed"
+tar -xzf "${workdir}/nitro-sandboxes-runtime.tar.gz" -C "$workdir"
+cp "${workdir}/SHA256SUM.signed" "${workdir}/SHA256SUM"
+(
+  cd "$workdir"
+  sha256sum -c SHA256SUM
+)
+install -m 0755 "${workdir}/containerd-shim-nitro-sandbox-v2" /usr/bin/containerd-shim-nitro-sandbox-v2
+
+# Guest image is a matched EIF + disk pair. Verify the published sha256 sidecar.
+fetch_guest() {
+  local name="$1" dest="$2"
+  local url="${GUEST_BASE}/${GUEST_ARCH}/${name}"
+  curl --fail --silent --show-error --location --retry 5 --output "$dest" "$url"
+  expected=$(curl --fail --silent --show-error --location --retry 5 "${url}.sha256" | awk '{print $1}')
+  actual=$(sha256sum "$dest" | awk '{print $1}')
+  if [ -z "$expected" ] || [ "$expected" != "$actual" ]; then
+    log "checksum mismatch for ${name}: expected ${expected:-<empty>} actual ${actual}"
+    exit 1
+  fi
+}
+fetch_guest nitro-sandbox-guest.eif "${IMAGES_DIR}/latest.eif"
+fetch_guest nitro-sandbox-guest-disk.img "${IMAGES_DIR}/latest-disk.img"
+ln -sfn latest-disk.img "${IMAGES_DIR}/rootfs.ext4"
+
+# Firecracker and jailer, verified against the release sha256.
+fc_name="firecracker-${FIRECRACKER_VERSION}-${FC_ARCH}.tgz"
+fc_url="https://github.com/firecracker-microvm/firecracker/releases/download/${FIRECRACKER_VERSION}/${fc_name}"
+curl --fail --silent --show-error --location --retry 5 --output "${workdir}/${fc_name}" "$fc_url"
+fc_expected=$(curl --fail --silent --show-error --location --retry 5 "${fc_url}.sha256.txt" | awk '{print $1}')
+fc_actual=$(sha256sum "${workdir}/${fc_name}" | awk '{print $1}')
+if [ -z "$fc_expected" ] || [ "$fc_expected" != "$fc_actual" ]; then
+  log "checksum mismatch for ${fc_name}"
+  exit 1
+fi
+tar -xzf "${workdir}/${fc_name}" -C "$workdir"
+install -m 0755 "${workdir}/release-${FIRECRACKER_VERSION}-${FC_ARCH}/firecracker-${FIRECRACKER_VERSION}-${FC_ARCH}" /usr/bin/firecracker
+install -m 0755 "${workdir}/release-${FIRECRACKER_VERSION}-${FC_ARCH}/jailer-${FIRECRACKER_VERSION}-${FC_ARCH}" /usr/bin/jailer
+
+cat >/etc/containerd/nitro-sandbox.toml <<'EOF'
+kernel_path = "/var/lib/nitro-sandbox-images/latest.eif"
+kubeconfig_path = "/var/lib/kubelet/kubeconfig"
+cpu_overcommit = true
+pcie_slots = 110
+data_base_dir = "/var/lib/nitro-sandbox"
+format_overlay = true
+EOF
+
+cat >/etc/modules-load.d/nitro-sandbox.conf <<'EOF'
+tun
+EOF
+modprobe tun || true
+modprobe nitro_enclaves || true
+
+cat >/etc/systemd/system/cri-proxy.service <<'EOF'
+[Unit]
+Description=CRI Proxy for nitro-sandbox
+After=containerd.service
+Requires=containerd.service
+Before=kubelet.service
+
+[Service]
+ExecStart=/usr/bin/containerd-shim-nitro-sandbox-v2 cri-proxy --listen /run/nitro-sandbox/cri-proxy.sock --containerd /run/containerd/containerd.sock
+RuntimeDirectory=nitro-sandbox
+RuntimeDirectoryPreserve=yes
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+cat >/etc/systemd/system/kubelet.service.d/restart-with-cri-proxy.conf <<'EOF'
+[Unit]
+Wants=cri-proxy.service
+After=cri-proxy.service
+PartOf=cri-proxy.service
+EOF
+
+# nodeadm-config caches NodeConfig before cloud-init, and nodeadm-run skips
+# the config phase unless that cache is stale. The kernel service writes the
+# runtime handlers before nodeadm-run. This file adds the kubelet endpoint
+# once the proxy binary is installed. Pointing kubelet at the proxy before
+# the binary exists would keep the node from registering.
+cat >/etc/eks/nodeadm.d/10-pod-isolation.yaml <<'EOF'
+apiVersion: node.eks.aws/v1alpha1
+kind: NodeConfig
+spec:
+  containerd:
+    config: |
+      [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.isolated-sandbox]
+      runtime_type = "io.containerd.nitro-sandbox.v2"
+      sandboxer = "shim"
+      privileged_without_host_devices = true
+
+      [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.confidential-sandbox]
+      runtime_type = "io.containerd.nitro-sandbox.v2"
+      sandboxer = "shim"
+      privileged_without_host_devices = true
+
+      [plugins.'io.containerd.cri.v1.images']
+      discard_unpacked_layers = false
+  kubelet:
+    config:
+      containerRuntimeEndpoint: "unix:///run/nitro-sandbox/cri-proxy.sock"
+    flags:
+      - "--node-labels=eks.amazonaws.com/nitro-sandbox=true"
+EOF
+
+systemctl daemon-reload
+systemctl enable cri-proxy.service
+
+# Wait until the first nodeadm run has finished. The oneshot is inactive
+# both before it starts and after it exits, so wait for its exit timestamp.
+# Re-running nodeadm while that join is still in progress races it.
+for _ in $(seq 1 180); do
+  nodeadm_state=$(systemctl show -p ActiveState --value nodeadm-run.service || true)
+  nodeadm_exit=$(systemctl show -p ExecMainExitTimestamp --value nodeadm-run.service || true)
+  if [ -n "$nodeadm_exit" ] && [ "$nodeadm_exit" != "n/a" ] && [ "$nodeadm_state" != "activating" ] && [ "$nodeadm_state" != "active" ]; then
+    break
+  fi
+  sleep 2
+done
+
+# Start the proxy before nodeadm restarts kubelet. nodeadm writes the
+# user kubelet config to config.json.d/40-nodeadm.conf. The base
+# config.json keeps the default containerd endpoint.
+systemctl start cri-proxy.service
+
+# Restarting containerd only reloads the config nodeadm already wrote.
+# Re-run nodeadm so it regenerates containerd and kubelet config from the
+# drop-in, including the isolated-sandbox runtime handler.
+/usr/bin/nodeadm init \
+  --config-source imds://user-data \
+  --config-source file:///etc/eks/nodeadm.d/ \
+  --config-cache /run/eks/nodeadm/config.json
+
+if ! grep -q 'runtimes.isolated-sandbox' /etc/containerd/config.toml; then
+  log "containerd config is missing the isolated-sandbox runtime"
+  exit 1
+fi
+if ! grep -q 'cri-proxy.sock' /etc/kubernetes/kubelet/config.json.d/40-nodeadm.conf; then
+  log "kubelet config is not pointed at the cri-proxy socket"
+  exit 1
+fi
+
+systemctl restart containerd
+systemctl restart cri-proxy.service
+for _ in $(seq 1 60); do
+  if [ -S /run/nitro-sandbox/cri-proxy.sock ]; then
+    break
+  fi
+  sleep 1
+done
+if [ ! -S /run/nitro-sandbox/cri-proxy.sock ]; then
+  log "cri-proxy socket did not appear"
+  exit 1
+fi
+
+systemctl restart kubelet
+
+touch /var/lib/nitro-sandbox/bootstrap.done
+log "Nitro Sandbox runtime installed"
+` }}
+{{- end }}
+
+{{- $discoveryTags := dict "karpenter.sh/discovery" $karpenterClusterName }}
+# aws-eks-cluster tags the cluster security group with aws:eks:cluster-name and
+# does not apply karpenter.sh/discovery to subnets. Callers on those clusters
+# pass subnet IDs. The security group default matches the cluster tag.
+{{- $clusterTags := dict "aws:eks:cluster-name" $karpenterClusterName }}
+{{- $amiSelectorTerms := $karpenterSpec.amiSelectorTerms | default (list (dict "alias" "al2023@latest")) }}
+{{- $subnetSelectorTerms := $karpenterSpec.subnetSelectorTerms | default (list (dict "tags" $discoveryTags)) }}
+{{- $securityGroupSelectorTerms := $karpenterSpec.securityGroupSelectorTerms | default (list (dict "tags" $clusterTags)) }}
+
+{{- $confidentialEnabled := true }}
+{{- $rcSpec := $spec.runtimeClasses | default dict }}
+{{- if hasKey $rcSpec "confidential" }}
+  {{- $confidentialEnabled = $rcSpec.confidential }}
+{{- end }}
+
+{{- $bootstrap = replace "__KUBERNETES_PATCH__" $kubernetesPatch $bootstrap }}
+{{- $bootstrap = replace "__GUEST_RELEASE_DATE__" $guestReleaseDate $bootstrap }}
+{{- $bootstrap = replace "__FIRECRACKER_VERSION__" $firecrackerVersion $bootstrap }}
+{{- $userData := $karpenterSpec.userData | default "" }}
+{{- if eq $userData "" }}
+  # Karpenter AL2023 wraps a plain shell script and merges it with its
+  # NodeConfig. A nested MIME document is easy to drop during that merge,
+  # and the node then joins without the sandbox runtime.
+  # Kernel and mempool setup must finish before nodeadm joins the node.
+  # The runtime install downloads a 2GiB guest disk, so it runs beside
+  # nodeadm. Blocking nodeadm on that download exceeds Karpenter's
+  # 15 minute registration window and the node never joins.
+  {{- $userData = printf "#!/bin/bash\nset -euxo pipefail\nexec > >(tee -a /var/log/nitro-sandbox-bootstrap.log) 2>&1\ninstall -d -m 0755 /usr/local/sbin /var/lib/nitro-sandbox\ncat >/usr/local/sbin/nitro-sandbox-kernel <<'KERNEL'\n#!/bin/bash\nset -euxo pipefail\nMIN_KERNEL=6.18.51\nMEMPOOL=95%%-1G\nkernel_ok() {\n  local rel major minor patch rest\n  rel=$(uname -r)\n  major=${rel%%%%.*}\n  rest=${rel#*.}\n  minor=${rest%%%%.*}\n  patch=${rest#*.}\n  patch=${patch%%%%[!0-9]*}\n  if [ \"$major\" -gt 6 ]; then return 0; fi\n  if [ \"$major\" -eq 6 ] && [ \"$minor\" -gt 18 ]; then return 0; fi\n  if [ \"$major\" -eq 6 ] && [ \"$minor\" -eq 18 ] && [ \"$patch\" -ge 51 ]; then return 0; fi\n  return 1\n}\nneed_reboot=0\nif ! kernel_ok; then\n  dnf install -y \"kernel6.18 >= 1:${MIN_KERNEL}\"\n  need_reboot=1\nfi\nif ! grep -q \"nitro_enclaves.mempool=${MEMPOOL}\" /proc/cmdline; then\n  grubby --update-kernel=ALL --args=\"nitro_enclaves.mempool=${MEMPOOL}\"\n  need_reboot=1\nfi\nif [ \"$need_reboot\" -eq 1 ]; then\n  reboot\n  exit 0\nfi\ninstall -d -m 0755 /etc/eks/nodeadm.d\nif [ -f /var/lib/nitro-sandbox/bootstrap.done ] && [ -x /usr/bin/containerd-shim-nitro-sandbox-v2 ]; then\n  endpoint=1\nelse\n  endpoint=0\nfi\n{\n  echo \"apiVersion: node.eks.aws/v1alpha1\"\n  echo \"kind: NodeConfig\"\n  echo \"spec:\"\n  echo \"  containerd:\"\n  echo \"    config: |\"\n  echo \"      [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.isolated-sandbox]\"\n  echo \"      runtime_type = \\\"io.containerd.nitro-sandbox.v2\\\"\"\n  echo \"      sandboxer = \\\"shim\\\"\"\n  echo \"      privileged_without_host_devices = true\"\n  echo \"      [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.confidential-sandbox]\"\n  echo \"      runtime_type = \\\"io.containerd.nitro-sandbox.v2\\\"\"\n  echo \"      sandboxer = \\\"shim\\\"\"\n  echo \"      privileged_without_host_devices = true\"\n  echo \"      [plugins.'io.containerd.cri.v1.images']\"\n  echo \"      discard_unpacked_layers = false\"\n  echo \"  kubelet:\"\n  if [ \"$endpoint\" -eq 1 ]; then\n    echo \"    config:\"\n    echo \"      containerRuntimeEndpoint: \\\"unix:///run/nitro-sandbox/cri-proxy.sock\\\"\"\n  fi\n  echo \"    flags:\"\n  echo \"      - \\\"--node-labels=eks.amazonaws.com/nitro-sandbox=true\\\"\"\n} >/etc/eks/nodeadm.d/10-pod-isolation.yaml\nKERNEL\nchmod 0755 /usr/local/sbin/nitro-sandbox-kernel\ncat >/usr/local/sbin/nitro-sandbox-bootstrap <<'BOOTSTRAP'\n%s\nBOOTSTRAP\nchmod 0755 /usr/local/sbin/nitro-sandbox-bootstrap\ncat >/etc/systemd/system/nitro-sandbox-kernel.service <<'EOF'\n[Unit]\nDescription=Apply the Nitro Sandbox kernel and memory pool before nodeadm\nAfter=network-online.target\nWants=network-online.target\nBefore=nodeadm-run.service\n\n[Service]\nType=oneshot\nExecStart=/usr/local/sbin/nitro-sandbox-kernel\nRemainAfterExit=yes\nStandardOutput=append:/var/log/nitro-sandbox-bootstrap.log\nStandardError=append:/var/log/nitro-sandbox-bootstrap.log\n\n[Install]\nWantedBy=multi-user.target\nEOF\ncat >/etc/systemd/system/nitro-sandbox-bootstrap.service <<'EOF'\n[Unit]\nDescription=Install the Nitro Sandbox runtime\nAfter=network-online.target nitro-sandbox-kernel.service\nWants=network-online.target nitro-sandbox-kernel.service\nConditionPathExists=!/var/lib/nitro-sandbox/bootstrap.done\n\n[Service]\nType=oneshot\nExecStart=/usr/local/sbin/nitro-sandbox-bootstrap\nRemainAfterExit=yes\nStandardOutput=append:/var/log/nitro-sandbox-bootstrap.log\nStandardError=append:/var/log/nitro-sandbox-bootstrap.log\n\n[Install]\nWantedBy=multi-user.target\nEOF\nsystemctl daemon-reload\nsystemctl enable nitro-sandbox-kernel.service nitro-sandbox-bootstrap.service\n/usr/local/sbin/nitro-sandbox-kernel\n" $bootstrap }}
+{{- end }}
+
+{{- $karpenter := dict
+  "role" $karpenterRole
+  "clusterName" $karpenterClusterName
+  "nodePoolName" ($karpenterSpec.nodePoolName | default "hops-nitro")
+  "nodeClassName" ($karpenterSpec.nodeClassName | default "hops-nitro-sandbox")
+  "amiFamily" ($karpenterSpec.amiFamily | default "AL2023")
+  "amiSelectorTerms" $amiSelectorTerms
+  "subnetSelectorTerms" $subnetSelectorTerms
+  "securityGroupSelectorTerms" $securityGroupSelectorTerms
+  "instanceFamilies" $instanceFamilies
+  "includeMetal" $includeMetal
+  "capacityTypes" $capacityTypes
+  "architecture" $architecture
+  "minCPU" $minCPU
+  "requirements" $requirements
+  "limits" ($karpenterSpec.limits | default (dict "cpu" "64" "memory" "256Gi"))
+  "disruption" ($karpenterSpec.disruption | default (dict "consolidationPolicy" "WhenEmptyOrUnderutilized" "consolidateAfter" "5m"))
+  "taint" $taint
+  "startupTaintKey" $startupTaintKey
+  "labels" $nodeLabels
+  "rootVolumeSize" ($karpenterSpec.rootVolumeSize | default "40Gi")
+  "userData" $userData
+  "tags" (mergeOverwrite (dict "Name" (printf "%s-nitro-sandbox" $karpenterClusterName)) ($karpenterSpec.tags | default dict))
+}}
+
+{{- $state := dict
+  "name" $name
+  "clusterName" $clusterName
+  "namespace" $namespace
+  "managementPolicies" $managementPolicies
+  "labels" $labels
+  "kubernetesProviderConfigRef" $k8sProviderConfigRef
+  "kubernetesVersion" $kubernetesVersion
+  "kubernetesPatch" $kubernetesPatch
+  "guestReleaseDate" $guestReleaseDate
+  "firecrackerVersion" $firecrackerVersion
+  "bootstrapScript" $bootstrap
+  "confidentialEnabled" $confidentialEnabled
+  "karpenter" $karpenter
+  "observed" (dict)
+  "status" (dict)
+}}

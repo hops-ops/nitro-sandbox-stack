@@ -1,0 +1,55 @@
+# code: language=yaml
+#
+# Karpenter NodePool for Nitro Sandbox nodes.
+# The permanent taint and the startup taint use different keys. Karpenter 1.15
+# rejects a NodePool that repeats the same key and effect in both lists.
+#
+
+---
+apiVersion: kubernetes.m.crossplane.io/v1alpha1
+kind: Object
+metadata:
+  name: {{ $state.name }}-nodepool
+  annotations:
+    {{ setResourceNameAnnotation "nodepool" }}
+  labels: {{ $state.labels | toJson }}
+spec:
+  managementPolicies: {{ $state.managementPolicies | toJson }}
+  forProvider:
+    manifest:
+      apiVersion: karpenter.sh/v1
+      kind: NodePool
+      metadata:
+        name: {{ $state.karpenter.nodePoolName }}
+        labels: {{ $state.labels | toJson }}
+      spec:
+        disruption:
+          {{- toYaml $state.karpenter.disruption | nindent 10 }}
+        template:
+          metadata:
+            labels:
+              {{- range $k, $v := $state.karpenter.labels }}
+              {{ $k }}: {{ $v | quote }}
+              {{- end }}
+          spec:
+            nodeClassRef:
+              group: karpenter.k8s.aws
+              kind: EC2NodeClass
+              name: {{ $state.karpenter.nodeClassName }}
+            taints:
+            - key: {{ $state.karpenter.taint.key }}
+              value: {{ $state.karpenter.taint.value | quote }}
+              effect: {{ $state.karpenter.taint.effect }}
+            startupTaints:
+            - key: {{ $state.karpenter.startupTaintKey }}
+              value: "true"
+              effect: {{ $state.karpenter.taint.effect }}
+            requirements:
+              {{- toYaml $state.karpenter.requirements | nindent 14 }}
+        {{- if $state.karpenter.limits }}
+        limits:
+          {{- toYaml $state.karpenter.limits | nindent 10 }}
+        {{- end }}
+  providerConfigRef:
+    name: {{ $state.kubernetesProviderConfigRef.name }}
+    kind: {{ $state.kubernetesProviderConfigRef.kind }}
