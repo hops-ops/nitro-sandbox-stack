@@ -176,13 +176,18 @@ spec:
     - -c
     - |
       set -eu
-      echo "GUEST_UNAME=$(uname -a)"
-      echo "GUEST_KERNEL=$(uname -r)"
-      echo "GUEST_PRODUCT=$(cat /sys/class/dmi/id/product_name 2>/dev/null || true)"
-      echo "GUEST_DISKS=$(ls /sys/block | tr '\\n' ' ')"
-      # Stay running so the verifier can read the guest kernel while the
-      # sandbox is still up. A completed sandbox can refuse container logs.
-      sleep 3600
+      GUEST_UNAME=$(uname -a)
+      GUEST_KERNEL=$(uname -r)
+      GUEST_PRODUCT=$(cat /sys/class/dmi/id/product_name 2>/dev/null || true)
+      GUEST_DISKS=$(ls /sys/block | tr '\\n' ' ')
+      # The sandbox can refuse container logs and exec. The termination
+      # message is reported by kubelet after the container exits.
+      {
+        echo "GUEST_UNAME=$GUEST_UNAME"
+        echo "GUEST_KERNEL=$GUEST_KERNEL"
+        echo "GUEST_PRODUCT=$GUEST_PRODUCT"
+        echo "GUEST_DISKS=$GUEST_DISKS"
+      } | tee /dev/termination-log
     resources:
       requests:
         cpu: "1"
@@ -197,12 +202,12 @@ then
   exit 1
 fi
 
-echo "waiting for Nitro Sandbox probe pod to run"
+echo "waiting for Nitro Sandbox probe pod to complete"
 i=0
 PHASE=""
 while [ "$i" -lt 360 ]; do
   PHASE=$(kubectl get pod nitro-sandbox-probe -n nitro-e2e -o jsonpath='{.status.phase}' 2>/dev/null || true)
-  if [ "$PHASE" = "Running" ] || [ "$PHASE" = "Succeeded" ] || [ "$PHASE" = "Failed" ]; then
+  if [ "$PHASE" = "Succeeded" ] || [ "$PHASE" = "Failed" ]; then
     break
   fi
   if [ "$i" -eq 120 ]; then
@@ -224,36 +229,22 @@ done
 
 dump_diagnostics
 
-if [ "$PHASE" != "Running" ] && [ "$PHASE" != "Succeeded" ]; then
-  echo "FAIL: Nitro Sandbox probe pod did not start (phase=$PHASE)"
+if [ "$PHASE" != "Succeeded" ]; then
+  echo "FAIL: Nitro Sandbox probe pod did not complete successfully (phase=$PHASE)"
   exit 1
 fi
 
 RUNTIME_CLASS=$(kubectl get pod nitro-sandbox-probe -n nitro-e2e -o jsonpath='{.spec.runtimeClassName}')
 POD_NODE=$(kubectl get pod nitro-sandbox-probe -n nitro-e2e -o jsonpath='{.spec.nodeName}')
-GUEST_KERNEL=""
-GUEST_PRODUCT=""
-PROBE_LOGS=""
-log_attempt=0
-while [ "$log_attempt" -lt 12 ]; do
-  PROBE_LOGS=$(kubectl logs nitro-sandbox-probe -n nitro-e2e 2>&1 || true)
-  GUEST_KERNEL=$(printf '%s\n' "$PROBE_LOGS" | sed -n 's/^GUEST_KERNEL=//p' | tail -n 1)
-  GUEST_PRODUCT=$(printf '%s\n' "$PROBE_LOGS" | sed -n 's/^GUEST_PRODUCT=//p' | tail -n 1)
-  if [ -n "$GUEST_KERNEL" ]; then
-    break
-  fi
-  log_attempt=$((log_attempt + 1))
-  sleep 5
-done
+PROBE_MESSAGE=$(kubectl get pod nitro-sandbox-probe -n nitro-e2e -o jsonpath='{.status.containerStatuses[0].state.terminated.message}')
+echo "termination message:"
+echo "$PROBE_MESSAGE"
+GUEST_KERNEL=$(echo "$PROBE_MESSAGE" | sed -n 's/^GUEST_KERNEL=//p' | tail -n 1)
+GUEST_PRODUCT=$(echo "$PROBE_MESSAGE" | sed -n 's/^GUEST_PRODUCT=//p' | tail -n 1)
 if [ -z "$GUEST_KERNEL" ]; then
-  echo "container logs did not include the guest kernel:"
-  printf '%s\n' "$PROBE_LOGS"
-  echo "reading the guest kernel with kubectl exec"
-  if ! GUEST_KERNEL=$(kubectl exec nitro-sandbox-probe -n nitro-e2e -- uname -r); then
-    echo "FAIL: could not read the guest kernel from the running sandbox"
-    exit 1
-  fi
-  GUEST_PRODUCT=$(kubectl exec nitro-sandbox-probe -n nitro-e2e -- cat /sys/class/dmi/id/product_name 2>/dev/null || true)
+  echo "termination message did not include the guest kernel"
+  echo "container logs:"
+  kubectl logs nitro-sandbox-probe -n nitro-e2e || true
 fi
 HOST_KERNEL=$(kubectl get node "$POD_NODE" -o jsonpath='{.status.nodeInfo.kernelVersion}')
 NODE_POOL=$(kubectl get node "$POD_NODE" -o jsonpath='{.metadata.labels.karpenter\\.sh/nodepool}')
